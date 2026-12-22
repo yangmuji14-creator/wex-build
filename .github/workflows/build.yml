@@ -1,4 +1,4 @@
-name: Build WhateverXe 0.9.0
+name: Build WhateverXe 0.9.0 Variant B
 
 on:
   push:
@@ -8,7 +8,7 @@ jobs:
   build:
     runs-on: macos-15-intel
     steps:
-      - name: Fetch SDK, Lilu 1.7.2, and patches
+      - name: Fetch SDK, Lilu 1.7.2, sources, and patches
         run: |
           mkdir -p "$GITHUB_WORKSPACE/out"
           git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git "$GITHUB_WORKSPACE/MacKernelSDK"
@@ -18,49 +18,67 @@ jobs:
           test -n "$LILU_KEXT"
           echo "LILU_KEXT=$LILU_KEXT" >> "$GITHUB_ENV"
 
-          curl -fSL https://raw.githubusercontent.com/lf-deng/HP-ZHAN66-G4-Hackintosh-Tahoe/main/Patches/tgl-edp-keep-rateset-0.9.0.patch -o "$GITHUB_WORKSPACE/keepfix.patch"
-
           git clone https://github.com/Elezorn/WhateverXe-TigerLakeH.git "$GITHUB_WORKSPACE/elezorn"
           cd "$GITHUB_WORKSPACE/elezorn"
-          git branch -a
           if git rev-parse --verify origin/gputicks-bootarg-087 >/dev/null 2>&1; then
-            git log -n 5 --oneline origin/gputicks-bootarg-087
             SHA="$(git log -1 --format=%H origin/gputicks-bootarg-087)"
           else
-            git log --all --no-merges --oneline --grep="gputicks" -n 5
-            SHA="$(git log --all --no-merges --grep="gputicks" -n 1 --format=%H)"
+            SHA="$(git log --all --no-merges --grep='gputicks' -n 1 --format=%H)"
           fi
-          echo "Using Elezorn commit: $SHA"
-          git show --stat "$SHA"
           git format-patch -1 "$SHA" --stdout > "$GITHUB_WORKSPACE/gputicks.patch"
-          cat "$GITHUB_WORKSPACE/gputicks.patch"
 
-      - name: Build Variant A (0.9.0 + keepfix + gputicks)
-        run: |
           (git clone --branch 0.9.0 --depth 1 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a" \
             || git clone --branch v0.9.0 --depth 1 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a")
-          cd "$GITHUB_WORKSPACE/wex-a"
-          git apply "$GITHUB_WORKSPACE/keepfix.patch"
-          (git apply "$GITHUB_WORKSPACE/gputicks.patch" \
-            || git apply -C2 "$GITHUB_WORKSPACE/gputicks.patch" \
-            || patch -p1 --fuzz=3 < "$GITHUB_WORKSPACE/gputicks.patch")
-          grep -rn "wex-skip-gputicks" WhateverXe/
-          ln -s "$GITHUB_WORKSPACE/MacKernelSDK" MacKernelSDK
-          ln -s "$LILU_KEXT" Lilu.kext
-          python3 tools/build.py --release
-          KEXT="$(find build -maxdepth 4 -name 'WhateverXe.kext' -type d | head -n 1)"
-          test -n "$KEXT"
-          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$GITHUB_WORKSPACE/out/WhateverXe-0.9.0-gputicks-keepfix.kext.zip"
+          git clone --branch modo3-oficial-090 --depth 1 https://github.com/rodgod-rr/WhateverXe.git "$GITHUB_WORKSPACE/wex-b"
+
+      - name: Diagnose 0.9.0 AUX & BootDepth gates
+        run: |
+          echo "=== TGLBootstrapAUXReady ==="
+          grep -rn -C 3 "TGLBootstrapAUXReady" "$GITHUB_WORKSPACE/wex-a/WhateverXe/" || true
+          echo "=== TGLBootDepth ==="
+          grep -rn -C 2 "TGLBootDepth" "$GITHUB_WORKSPACE/wex-a/WhateverXe/" || true
+          echo "=== wex-tgl-edp-keep ==="
+          grep -rn -C 2 "wex-tgl-edp-keep" "$GITHUB_WORKSPACE/wex-a/WhateverXe/" || true
+          echo "=== rodgod-rr G15 AUX/setmode ==="
+          grep -rn "g15-setmode\|setmode" "$GITHUB_WORKSPACE/wex-b/WhateverXe/" | head -n 15 || true
 
       - name: Build Variant B (rodgod-rr modo3-oficial-090 + gputicks)
-        continue-on-error: true
         run: |
-          git clone --branch modo3-oficial-090 --depth 1 https://github.com/rodgod-rr/WhateverXe.git "$GITHUB_WORKSPACE/wex-b"
           cd "$GITHUB_WORKSPACE/wex-b"
-          (git apply "$GITHUB_WORKSPACE/gputicks.patch" \
-            || git apply -C2 "$GITHUB_WORKSPACE/gputicks.patch" \
-            || patch -p1 --fuzz=3 < "$GITHUB_WORKSPACE/gputicks.patch")
-          grep -rn "wex-skip-gputicks" WhateverXe/
+          if (git apply "$GITHUB_WORKSPACE/gputicks.patch" \
+              || git apply -C1 "$GITHUB_WORKSPACE/gputicks.patch" \
+              || patch -p1 --fuzz=3 < "$GITHUB_WORKSPACE/gputicks.patch"); then
+            echo "Patch applied cleanly."
+          else
+            echo "Patch failed, using Python injector fallback..."
+            git checkout -- .
+            python3 - <<'PY'
+          import re, pathlib
+          p = pathlib.Path("WhateverXe/kern_xe.cpp")
+          s = p.read_text()
+          m = re.search(r'(uint32_t\s+XE::wrapTGLRegisterRead\s*\(([^)]*)\)\s*\{)', s)
+          assert m, "wrapTGLRegisterRead not found!"
+          params = m.group(2)
+          print("SIG:", m.group(1))
+          pm = re.findall(r'\b(?:uint32_t|uint64_t|unsigned int|unsigned|int|size_t)\s+(\w+)', params)
+          print("PARAMS:", pm)
+          assert pm, f"no int param in {params}"
+          reg_var = pm[-1]
+          for name in pm:
+              if name.lower() in ("reg", "offset", "addr", "address", "mmio"):
+                  reg_var = name
+                  break
+          inj = (
+              "\n\tstatic int wexSkipGPUTicksArg = -1;\n"
+              "\tif (wexSkipGPUTicksArg < 0) wexSkipGPUTicksArg = checkKernelArgument(\"-wex-skip-gputicks\") ? 1 : 0;\n"
+              f"\tif (wexSkipGPUTicksArg && {reg_var} == 0x2910U) return 0;\n"
+          )
+          p.write_text(s[:m.end()] + inj + s[m.end():])
+          print("INJECTED using var:", reg_var)
+          PY
+          fi
+          rm -f WhateverXe/*.rej
+          grep -rn -C 2 "wex-skip-gputicks" WhateverXe/
           ln -s "$GITHUB_WORKSPACE/MacKernelSDK" MacKernelSDK
           ln -s "$LILU_KEXT" Lilu.kext
           python3 tools/build.py --release
@@ -68,10 +86,8 @@ jobs:
           test -n "$KEXT"
           ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$GITHUB_WORKSPACE/out/WhateverXe-0.9.0-rodgod-gputicks.kext.zip"
 
-      - name: Upload built kexts
-        if: always()
+      - name: Upload Variant B
         uses: actions/upload-artifact@v4
         with:
-          name: WhateverXe-0.9.0-custom
+          name: WhateverXe-0.9.0-rodgod-gputicks
           path: out/*.zip
-          if-no-files-found: warn
