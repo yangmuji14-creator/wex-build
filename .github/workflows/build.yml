@@ -1,93 +1,126 @@
-name: Build WhateverXe 0.9.0 Variant B
+name: Build WhateverXe Variant B
 
 on:
-  push:
   workflow_dispatch:
+  push:
+    branches: [main, master]
 
 jobs:
   build:
     runs-on: macos-15-intel
     steps:
-      - name: Fetch SDK, Lilu 1.7.2, sources, and patches
+      - name: Fetch dependencies (MacKernelSDK + Lilu 1.7.2)
         run: |
-          mkdir -p "$GITHUB_WORKSPACE/out"
+          set -euo pipefail
           git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git "$GITHUB_WORKSPACE/MacKernelSDK"
-          curl -fSL https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-DEBUG.zip -o "$GITHUB_WORKSPACE/lilu.zip"
+          curl -fsSL https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-DEBUG.zip -o "$GITHUB_WORKSPACE/lilu.zip"
+          mkdir -p "$GITHUB_WORKSPACE/lilu_dir"
           unzip -q "$GITHUB_WORKSPACE/lilu.zip" -d "$GITHUB_WORKSPACE/lilu_dir"
-          LILU_KEXT="$(find "$GITHUB_WORKSPACE/lilu_dir" -maxdepth 3 -name 'Lilu.kext' -type d | head -n 1)"
-          test -n "$LILU_KEXT"
-          echo "LILU_KEXT=$LILU_KEXT" >> "$GITHUB_ENV"
-
-          git clone https://github.com/Elezorn/WhateverXe-TigerLakeH.git "$GITHUB_WORKSPACE/elezorn"
-          cd "$GITHUB_WORKSPACE/elezorn"
-          if git rev-parse --verify origin/gputicks-bootarg-087 >/dev/null 2>&1; then
-            SHA="$(git log -1 --format=%H origin/gputicks-bootarg-087)"
-          else
-            SHA="$(git log --all --no-merges --grep='gputicks' -n 1 --format=%H)"
-          fi
-          git format-patch -1 "$SHA" --stdout > "$GITHUB_WORKSPACE/gputicks.patch"
-
-          (git clone --branch 0.9.0 --depth 1 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a" \
-            || git clone --branch v0.9.0 --depth 1 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a")
-          git clone --branch modo3-oficial-090 --depth 1 https://github.com/rodgod-rr/WhateverXe.git "$GITHUB_WORKSPACE/wex-b"
+          test -d "$GITHUB_WORKSPACE/lilu_dir/Lilu.kext/Contents/Resources"
 
       - name: Diagnose 0.9.0 AUX & BootDepth gates
+        continue-on-error: true
         run: |
-          echo "=== TGLBootstrapAUXReady ==="
-          grep -rn -C 3 "TGLBootstrapAUXReady" "$GITHUB_WORKSPACE/wex-a/WhateverXe/" || true
-          echo "=== TGLBootDepth ==="
-          grep -rn -C 2 "TGLBootDepth" "$GITHUB_WORKSPACE/wex-a/WhateverXe/" || true
-          echo "=== wex-tgl-edp-keep ==="
-          grep -rn -C 2 "wex-tgl-edp-keep" "$GITHUB_WORKSPACE/wex-a/WhateverXe/" || true
-          echo "=== rodgod-rr G15 AUX/setmode ==="
-          grep -rn "g15-setmode\|setmode" "$GITHUB_WORKSPACE/wex-b/WhateverXe/" | head -n 15 || true
+          git clone --depth 1 --branch 0.9.0 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a" \
+            || git clone --depth 1 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a"
+          echo "=== TGLBootstrapAUXReady / TGLBootDepth / wex-tgl-edp-keep ==="
+          grep -rn -C 2 -E "TGLBootstrapAUXReady|TGLBootDepth|wex-tgl-edp-keep" "$GITHUB_WORKSPACE/wex-a/WhateverXe" || true
 
-      - name: Build Variant B (rodgod-rr modo3-oficial-090 + gputicks)
+      - name: Clone rodgod-rr/WhateverXe (modo3-oficial-090)
         run: |
-          cd "$GITHUB_WORKSPACE/wex-b"
-          if (git apply "$GITHUB_WORKSPACE/gputicks.patch" \
-              || git apply -C1 "$GITHUB_WORKSPACE/gputicks.patch" \
-              || patch -p1 --fuzz=3 < "$GITHUB_WORKSPACE/gputicks.patch"); then
-            echo "Patch applied cleanly."
-          else
-            echo "Patch failed, using Python injector fallback..."
-            git checkout -- .
-            python3 - <<'PY'
-          import re, pathlib
-          p = pathlib.Path("WhateverXe/kern_xe.cpp")
-          s = p.read_text()
-          m = re.search(r'(uint32_t\s+XE::wrapTGLRegisterRead\s*\(([^)]*)\)\s*\{)', s)
-          assert m, "wrapTGLRegisterRead not found!"
-          params = m.group(2)
-          print("SIG:", m.group(1))
-          pm = re.findall(r'\b(?:uint32_t|uint64_t|unsigned int|unsigned|int|size_t)\s+(\w+)', params)
-          print("PARAMS:", pm)
-          assert pm, f"no int param in {params}"
-          reg_var = pm[-1]
-          for name in pm:
-              if name.lower() in ("reg", "offset", "addr", "address", "mmio"):
-                  reg_var = name
-                  break
-          inj = (
-              "\n\tstatic int wexSkipGPUTicksArg = -1;\n"
-              "\tif (wexSkipGPUTicksArg < 0) wexSkipGPUTicksArg = checkKernelArgument(\"-wex-skip-gputicks\") ? 1 : 0;\n"
-              f"\tif (wexSkipGPUTicksArg && {reg_var} == 0x2910U) return 0;\n"
+          set -euo pipefail
+          git clone --depth 1 --branch modo3-oficial-090 https://github.com/rodgod-rr/WhateverXe.git "$GITHUB_WORKSPACE/wex-b"
+
+      - name: Inject -wex-skip-gputicks safely
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          p = pathlib.Path("wex-b/WhateverXe/kern_xe.cpp")
+          src = p.read_text(encoding="utf-8")
+
+          if "wex-skip-gputicks" in src:
+              print("Already contains wex-skip-gputicks")
+              sys.exit(0)
+
+          m = re.search(r'\b(?:XE::)?wrapTGLRegisterRead\s*\(([^)]*)\)\s*(?:const\s*)?\{', src)
+          if not m:
+              print("ERROR: wrapTGLRegisterRead definition not found!")
+              for i, line in enumerate(src.splitlines(), 1):
+                  if "wrapTGLRegisterRead" in line:
+                      print(f"  line {i}: {line}")
+              sys.exit(1)
+
+          print("FOUND SIG:", m.group(0).replace("\n", " "))
+          raw_params = re.sub(r'/\*.*?\*/', '', m.group(1), flags=re.S)
+          raw_params = re.sub(r'//.*', '', raw_params)
+          params = [x.strip() for x in raw_params.split(",") if x.strip()]
+          print("PARAMS:", params)
+          if len(params) < 2:
+              sys.exit(f"ERROR: expected >= 2 params, got {params}")
+
+          p2 = params[1].split("=")[0].strip()
+          if "*" in p2:
+              sys.exit(f"ERROR: 2nd param looks like a pointer: {p2}")
+          ids = re.findall(r'[A-Za-z_]\w*', p2)
+          if not ids:
+              sys.exit(f"ERROR: no identifier in 2nd param: {p2}")
+          reg = ids[-1]
+          bad = {
+              "long", "int", "unsigned", "signed", "const", "volatile",
+              "short", "char", "void", "uint8_t", "uint16_t", "uint32_t",
+              "uint64_t", "int32_t", "int64_t", "size_t", "UInt32", "UInt64",
+              "mach_vm_address_t", "uintptr_t",
+          }
+          if reg in bad:
+              sys.exit(f"ERROR: extracted keyword '{reg}' from {params}")
+
+          inject = (
+              "\n"
+              "\tstatic int wexSkipGPUTicksState = -1;\n"
+              "\tif (__builtin_expect(__atomic_load_n(&wexSkipGPUTicksState, __ATOMIC_RELAXED) < 0, 0)) {\n"
+              "\t\tconst bool skip = checkKernelArgument(\"-wex-skip-gputicks\");\n"
+              "\t\t__atomic_store_n(&wexSkipGPUTicksState, skip ? 1 : 0, __ATOMIC_RELAXED);\n"
+              "\t}\n"
+              f"\tif (__atomic_load_n(&wexSkipGPUTicksState, __ATOMIC_RELAXED) == 1 && static_cast<uint64_t>({reg}) == 0x2910U) return 0;\n"
           )
-          p.write_text(s[:m.end()] + inj + s[m.end():])
-          print("INJECTED using var:", reg_var)
+
+          pos = m.end()
+          src = src[:pos] + inject + src[pos:]
+
+          mi = re.search(r'\bvoid\s+XE::init\s*\(\s*\)\s*\{', src)
+          if mi:
+              pub = (
+                  "\n"
+                  "\tif (checkKernelArgument(\"-wex-skip-gputicks\")) {\n"
+                  "\t\tif (auto *res = IOService::getResourceService()) {\n"
+                  "\t\t\tres->setProperty(\"WhateverXeSkipGPUTicks\", kOSBooleanTrue);\n"
+                  "\t\t}\n"
+                  "\t}\n"
+              )
+              src = src[:mi.end()] + pub + src[mi.end():]
+              print("Published WhateverXeSkipGPUTicks in XE::init()")
+
+          p.write_text(src, encoding="utf-8")
+          print(f"SUCCESS: injected guard using param '{reg}'")
           PY
-          fi
-          rm -f WhateverXe/*.rej
-          grep -rn -C 2 "wex-skip-gputicks" WhateverXe/
-          ln -s "$GITHUB_WORKSPACE/MacKernelSDK" MacKernelSDK
-          ln -s "$LILU_KEXT" Lilu.kext
-          python3 tools/build.py --release
-          KEXT="$(find build -maxdepth 4 -name 'WhateverXe.kext' -type d | head -n 1)"
+          echo "=== Verify injected lines ==="
+          grep -n -C 1 -E "wex-skip-gputicks|0x2910U" "$GITHUB_WORKSPACE/wex-b/WhateverXe/kern_xe.cpp"
+
+      - name: Build Variant B
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/wex-b"
+          python3 tools/build.py --sdk "$GITHUB_WORKSPACE/MacKernelSDK" --lilu "$GITHUB_WORKSPACE/lilu_dir/Lilu.kext" --release
+          KEXT="$(find build -maxdepth 3 -type d -name 'WhateverXe.kext' | head -n 1)"
           test -n "$KEXT"
-          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$GITHUB_WORKSPACE/out/WhateverXe-0.9.0-rodgod-gputicks.kext.zip"
+          echo "Found built kext: $KEXT"
+          ditto -c -k --keepParent "$KEXT" "$GITHUB_WORKSPACE/WhateverXe-0.9.0-rodgod-gputicks.kext.zip"
+          ls -lh "$GITHUB_WORKSPACE/WhateverXe-0.9.0-rodgod-gputicks.kext.zip"
 
       - name: Upload Variant B
         uses: actions/upload-artifact@v4
         with:
           name: WhateverXe-0.9.0-rodgod-gputicks
-          path: out/*.zip
+          path: ${{ github.workspace }}/WhateverXe-0.9.0-rodgod-gputicks.kext.zip
