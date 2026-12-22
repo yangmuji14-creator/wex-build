@@ -1,0 +1,77 @@
+name: Build WhateverXe 0.9.0
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Fetch SDK, Lilu 1.7.2, and patches
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git "$GITHUB_WORKSPACE/MacKernelSDK"
+          curl -fSL https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-DEBUG.zip -o "$GITHUB_WORKSPACE/lilu.zip"
+          unzip -q "$GITHUB_WORKSPACE/lilu.zip" -d "$GITHUB_WORKSPACE/lilu_dir"
+          LILU_KEXT="$(find "$GITHUB_WORKSPACE/lilu_dir" -maxdepth 3 -name 'Lilu.kext' -type d | head -n 1)"
+          test -n "$LILU_KEXT"
+          echo "LILU_KEXT=$LILU_KEXT" >> "$GITHUB_ENV"
+
+          curl -fSL https://raw.githubusercontent.com/lf-deng/HP-ZHAN66-G4-Hackintosh-Tahoe/main/Patches/tgl-edp-keep-rateset-0.9.0.patch -o "$GITHUB_WORKSPACE/keepfix.patch"
+
+          git clone https://github.com/Elezorn/WhateverXe-TigerLakeH.git "$GITHUB_WORKSPACE/elezorn"
+          cd "$GITHUB_WORKSPACE/elezorn"
+          git branch -a
+          if git rev-parse --verify origin/gputicks-bootarg-087 >/dev/null 2>&1; then
+            git log -n 5 --oneline origin/gputicks-bootarg-087
+            SHA="$(git log -1 --format=%H origin/gputicks-bootarg-087)"
+          else
+            git log --all --no-merges --oneline --grep="gputicks" -n 5
+            SHA="$(git log --all --no-merges --grep="gputicks" -n 1 --format=%H)"
+          fi
+          echo "Using Elezorn commit: $SHA"
+          git show --stat "$SHA"
+          git format-patch -1 "$SHA" --stdout > "$GITHUB_WORKSPACE/gputicks.patch"
+          cat "$GITHUB_WORKSPACE/gputicks.patch"
+
+      - name: Build Variant A (0.9.0 + keepfix + gputicks)
+        run: |
+          (git clone --branch 0.9.0 --depth 1 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a" \
+            || git clone --branch v0.9.0 --depth 1 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a")
+          cd "$GITHUB_WORKSPACE/wex-a"
+          git apply "$GITHUB_WORKSPACE/keepfix.patch"
+          (git apply "$GITHUB_WORKSPACE/gputicks.patch" \
+            || git apply -C2 "$GITHUB_WORKSPACE/gputicks.patch" \
+            || patch -p1 --fuzz=3 < "$GITHUB_WORKSPACE/gputicks.patch")
+          grep -rn "wex-skip-gputicks" WhateverXe/
+          ln -s "$GITHUB_WORKSPACE/MacKernelSDK" MacKernelSDK
+          ln -s "$LILU_KEXT" Lilu.kext
+          python3 tools/build.py --release
+          KEXT="$(find build -maxdepth 4 -name 'WhateverXe.kext' -type d | head -n 1)"
+          test -n "$KEXT"
+          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$GITHUB_WORKSPACE/out/WhateverXe-0.9.0-gputicks-keepfix.kext.zip"
+
+      - name: Build Variant B (rodgod-rr modo3-oficial-090 + gputicks)
+        continue-on-error: true
+        run: |
+          git clone --branch modo3-oficial-090 --depth 1 https://github.com/rodgod-rr/WhateverXe.git "$GITHUB_WORKSPACE/wex-b"
+          cd "$GITHUB_WORKSPACE/wex-b"
+          (git apply "$GITHUB_WORKSPACE/gputicks.patch" \
+            || git apply -C2 "$GITHUB_WORKSPACE/gputicks.patch" \
+            || patch -p1 --fuzz=3 < "$GITHUB_WORKSPACE/gputicks.patch")
+          grep -rn "wex-skip-gputicks" WhateverXe/
+          ln -s "$GITHUB_WORKSPACE/MacKernelSDK" MacKernelSDK
+          ln -s "$LILU_KEXT" Lilu.kext
+          python3 tools/build.py --release
+          KEXT="$(find build -maxdepth 4 -name 'WhateverXe.kext' -type d | head -n 1)"
+          test -n "$KEXT"
+          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$GITHUB_WORKSPACE/out/WhateverXe-0.9.0-rodgod-gputicks.kext.zip"
+
+      - name: Upload built kexts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: WhateverXe-0.9.0-custom
+          path: out/*.zip
+          if-no-files-found: warn
