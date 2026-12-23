@@ -1,4 +1,4 @@
-name: Build WhateverXe 0.9.0 (TGL Keep + NoExtDPCD)
+name: Build WhateverXe 0.9.0 (G15 5511 Fastset + NoExtDPCD)
 
 on:
   workflow_dispatch:
@@ -21,110 +21,19 @@ jobs:
           git -C wex apply "$PWD/keep.patch"
           echo "=== lf-deng keepfix applied cleanly ==="
 
-      - name: Diagnose 0.9.0 AUX & BootDepth gates
-        run: |
-          set -u
-          echo "=== grep markers in kern_xe.cpp ==="
-          grep -nE "wrapTGLRegisterRead|wrapTGLReadAUX|wrapTGLWriteAUX|TGLBootDepth|keepTGL|hwRegsNeedUpdate|TGLBootstrapAUXReady|TGLPanelDepth|XE::init\(" wex/WhateverXe/kern_xe.cpp | head -n 120 || true
-          echo "=== grep TGLBootDepth/keepTGL context ==="
-          for ln in $(grep -nE "TGLBootDepthKept|TGLBootDepthEnd" wex/WhateverXe/kern_xe.cpp | cut -d: -f1 | head -n 6); do
-            s=$((ln > 25 ? ln - 25 : 1))
-            e=$((ln + 15))
-            echo "--- lines $s..$e ---"
-            sed -n "${s},${e}p" wex/WhateverXe/kern_xe.cpp
-          done
-          echo "=== wrapTGLReadAUX/WriteAUX headers ==="
-          for pat in "wrapTGLReadAUX" "wrapTGLWriteAUX"; do
-            for ln in $(grep -nE "XE::${pat}\(" wex/WhateverXe/kern_xe.cpp | cut -d: -f1 | head -n 3); do
-              e=$((ln + 20))
-              echo "--- ${pat} lines $ln..$e ---"
-              sed -n "${ln},${e}p" wex/WhateverXe/kern_xe.cpp
-            done
-          done
-
-      - name: Patch -wex-skip-gputicks (strict) + -wex-no-ext-dpcd + passive diag
+      - name: Patch exact 0.9.0 hooks (STRICT)
         run: |
           python3 - <<'PY'
-          import pathlib, re, sys
+          import pathlib, re
 
           p = pathlib.Path("wex/WhateverXe/kern_xe.cpp")
           src = p.read_text(encoding="utf-8")
 
-          CPP_KEYWORDS = {
-              "void","int","unsigned","signed","long","short","char","bool",
-              "uint8_t","uint16_t","uint32_t","uint64_t","int32_t","int64_t",
-              "size_t","ssize_t","const","static","volatile","register",
-              "struct","class","enum","auto","IOReturn","kern_return_t"
-          }
-
-          def find_matching_brace(text, open_idx):
-              assert text[open_idx] == "{"
-              depth = 1
-              i = open_idx + 1
-              n = len(text)
-              while i < n and depth > 0:
-                  c = text[i]
-                  nxt = text[i+1] if i + 1 < n else ""
-                  if c == "/" and nxt == "/":
-                      i += 2
-                      while i < n and text[i] != "\n":
-                          i += 1
-                  elif c == "/" and nxt == "*":
-                      i += 2
-                      while i + 1 < n and not (text[i] == "*" and text[i+1] == "/"):
-                          i += 1
-                      i += 2
-                  elif c in ('"', "'"):
-                      q = c
-                      i += 1
-                      while i < n:
-                          if text[i] == "\\":
-                              i += 2
-                          elif text[i] == q:
-                              i += 1
-                              break
-                          else:
-                              i += 1
-                  elif c == "{":
-                      depth += 1
-                      i += 1
-                  elif c == "}":
-                      depth -= 1
-                      if depth == 0:
-                          return i
-                      i += 1
-                  else:
-                      i += 1
-              raise RuntimeError("Unmatched brace")
-
-          def param_name(param):
-              param = param.split("=")[0].strip()
-              toks = re.findall(r"[A-Za-z_]\w*", param)
-              if not toks:
-                  return None
-              name = toks[-1]
-              if name in CPP_KEYWORDS:
-                  return None
-              return name
-
-          def find_func_def(text, func_name):
-              pat = re.compile(rf"^[ \t]*([^\n;{{}}]*?\b{re.escape(func_name)}\s*\(([^)]*)\)[^{{;]*)\{{", re.MULTILINE)
-              for m in pat.finditer(text):
-                  head = m.group(1).strip()
-                  if head.startswith(("return ", "if ", "if(", "while ", "for ")):
-                      continue
-                  if "=" in head.split(func_name)[0]:
-                      continue
-                  open_idx = m.end() - 1
-                  close_idx = find_matching_brace(text, open_idx)
-                  return m, open_idx, close_idx
-              return None
-
-          # 1. Insert atomic helper block right before the first XE:: method definition
           helper = r"""
-          // === WEX G15 5511 patch helpers (lock-free POD, zero extra AUX calls) ===
-          static int wexSkipGPUTicksState = 0; // 0=unset, 1=off, 2=on
-          static int wexNoExtDPCDState = 0;    // 0=unset, 1=off, 2=on
+          // === WEX G15 5511 exact helpers (lock-free POD, zero extra AUX during read hook) ===
+          static int wexSkipGPUTicksState = 0;
+          static int wexNoExtDPCDState = 0;
+          static int wexFastsetKeepState = 0;
           static uint8_t wexDPCD000[16] {};
           static uint8_t wexDPCD2200[16] {};
           static uint8_t wexDPCD100[16] {};
@@ -133,8 +42,43 @@ jobs:
           static uint32_t wexDPCD2200Mask = 0;
           static uint32_t wexDPCDMaskedCount = 0;
           static uint32_t wexDPCDReadCalls = 0;
-          static uint8_t wexWriteLog[4 + 4 * 8] {'W','E','X','W'};
+          static uint8_t wexWriteLog[4 + 8 * 8] {'W','E','X','W'};
           static uint32_t wexWriteLogCount = 0;
+          static uint32_t wexFastsetCalls = 0;
+          static uint32_t wexFastsetSavedFirst = 0;
+
+          struct WexFastsetDiag {
+              uint32_t magic;
+              uint32_t calls;
+              uint32_t hold;
+              uint32_t reasons;
+              uint32_t pipe;
+              uint32_t ddi;
+              uint32_t func;
+              uint32_t wantFunc;
+              uint32_t conf;
+              uint32_t ddiBuf;
+              uint32_t dpTP;
+              uint32_t ppStatus;
+              uint32_t cdclkPLL;
+              uint32_t dbufS1;
+              uint32_t dcState;
+              uint32_t linkM;
+              uint32_t linkN;
+              uint32_t pipeSrc;
+              uint32_t wantPipeSrc;
+              uint32_t timing0;
+              uint32_t wantTiming0;
+              uint32_t timing3;
+              uint32_t wantTiming3;
+              uint32_t pixelClockKHz;
+              uint32_t liveClockKHz;
+              uint8_t  link[2];
+              uint8_t  stat[3];
+              uint8_t  link115;
+              uint8_t  sinkRead;
+              uint8_t  reserved;
+          };
 
           static bool wexCheckFlag(int *state, const char *flag) {
               int s = __atomic_load_n(state, __ATOMIC_ACQUIRE);
@@ -145,7 +89,8 @@ jobs:
               return s == 2;
           }
           static bool wexSkipGPUTicks() { return wexCheckFlag(&wexSkipGPUTicksState, "-wex-skip-gputicks"); }
-          static bool wexNoExtDPCD() { return wexCheckFlag(&wexNoExtDPCDState, "-wex-no-ext-dpcd"); }
+          static bool wexNoExtDPCD()    { return wexCheckFlag(&wexNoExtDPCDState, "-wex-no-ext-dpcd"); }
+          static bool wexFastsetKeep()  { return wexCheckFlag(&wexFastsetKeepState, "-wex-fastset-keep"); }
 
           static void wexPublishDPCDDiag() {
               uint8_t diag[72] {};
@@ -214,7 +159,8 @@ jobs:
           static void wexDPCDOnWrite(uint32_t addr, const uint8_t *buf, size_t len) {
               if (!buf || len == 0) return;
               if (addr + len <= 0x0100U || addr >= 0x0120U) return;
-              uint32_t idx = __atomic_fetch_add(&wexWriteLogCount, 1U, __ATOMIC_RELAXED) % 4U;
+              uint32_t idx = __atomic_fetch_add(&wexWriteLogCount, 1U, __ATOMIC_RELAXED);
+              if (idx >= 8U) return; // keep FIRST 8 writes so 0x0100 is never overwritten
               uint8_t *rec = &wexWriteLog[4 + idx * 8];
               memcpy(rec, &addr, 4);
               rec[4] = rec[5] = rec[6] = rec[7] = 0;
@@ -226,110 +172,226 @@ jobs:
                   }
               }
           }
-          // === end WEX G15 5511 patch helpers ===
+
+          static uint32_t wfLanes(uint32_t reg) {
+              uint32_t w = (reg >> 1) & 7U;
+              return w == 0U ? 1U : (w == 1U ? 2U : (w == 3U ? 4U : 0U));
+          }
+          static uint32_t wfBpp(uint32_t func) {
+              static const uint8_t bpc[4] {8, 10, 6, 12};
+              uint32_t v = (func >> 20) & 7U;
+              return v < 4U ? 3U * bpc[v] : 0U;
+          }
+          static bool wfFuzzyClock(uint64_t a, uint64_t b) {
+              if (a == b) return true;
+              if (!a || !b) return false;
+              uint64_t diff = a > b ? a - b : b - a;
+              return (diff + a + b) * 100ULL / (a + b) < 105ULL;
+          }
+          // === end WEX G15 5511 exact helpers ===
           """
 
           m_first = re.search(r"^[ \t]*[^\n;{}]*\bXE::[A-Za-z_]\w*\s*\(", src, re.MULTILINE)
-          assert m_first, "Could not find first XE:: method definition"
+          assert m_first, "Could not find first XE:: method"
           src = src[:m_first.start()] + helper + "\n" + src[m_first.start():]
+          print("OK 0: helpers inserted")
 
-          # 2. Publish flags inside XE::init()
-          m_init = find_func_def(src, "XE::init")
-          assert m_init, "Could not find XE::init()"
-          _, init_open, _ = m_init
+          # 1. XE::init() property publish
+          t_init = "void XE::init() {"
+          assert src.count(t_init) == 1, f"Expected 1 '{t_init}', got {src.count(t_init)}"
           init_inject = (
-              "\n\tif (auto *wexRoot = IORegistryEntry::getRegistryRoot()) {\n"
+              t_init + "\n"
+              "\tif (auto *wexRoot = IORegistryEntry::getRegistryRoot()) {\n"
               "\t\twexRoot->setProperty(\"WhateverXeSkipGPUTicks\", wexSkipGPUTicks() ? kOSBooleanTrue : kOSBooleanFalse);\n"
               "\t\twexRoot->setProperty(\"WhateverXeNoExtDPCD\", wexNoExtDPCD() ? kOSBooleanTrue : kOSBooleanFalse);\n"
+              "\t\twexRoot->setProperty(\"WhateverXeFastsetKeep\", wexFastsetKeep() ? kOSBooleanTrue : kOSBooleanFalse);\n"
               "\t}\n"
           )
-          src = src[:init_open + 1] + init_inject + src[init_open + 1:]
-          print("OK: XE::init() property publish injected")
+          src = src.replace(t_init, init_inject, 1)
+          print("OK 1: XE::init() patched")
 
-          # 3. STRICT: inject -wex-skip-gputicks at top of wrapTGLRegisterRead
-          m_reg = find_func_def(src, "XE::wrapTGLRegisterRead")
-          if not m_reg:
-              m_reg = find_func_def(src, "wrapTGLRegisterRead")
-          assert m_reg, "FATAL: wrapTGLRegisterRead not found!"
-          mr, reg_open, _ = m_reg
-          rparams = [x.strip() for x in mr.group(2).split(",") if x.strip()]
-          assert len(rparams) >= 2, f"FATAL: unexpected wrapTGLRegisterRead params: {rparams}"
-          off_name = param_name(rparams[1])
-          assert off_name and off_name not in CPP_KEYWORDS, f"FATAL: bad offset param from {rparams[1]!r}"
-          src = src[:reg_open + 1] + f"\n\tif (wexSkipGPUTicks() && {off_name} == 0x2910U) return 0;\n" + src[reg_open + 1:]
-          print(f"OK (STRICT): -wex-skip-gputicks injected using offset param '{off_name}' in {mr.group(1).strip()}")
+          # 2. wrapTGLRegisterRead: STRICT -wex-skip-gputicks
+          t_reg = "uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {"
+          assert src.count(t_reg) == 1, f"Expected 1 '{t_reg}', got {src.count(t_reg)}"
+          src = src.replace(t_reg, t_reg + "\n\tif (wexSkipGPUTicks() && reg == 0x2910U) return 0;\n", 1)
+          print("OK 2: wrapTGLRegisterRead patched (-wex-skip-gputicks)")
 
-          # 4. Wrap wrapTGLReadAUX for -wex-no-ext-dpcd + WEXDPCDDiag
-          m_aux = find_func_def(src, "XE::wrapTGLReadAUX") or find_func_def(src, "wrapTGLReadAUX")
-          if not m_aux:
-              print("::warning::wrapTGLReadAUX not found — skipping -wex-no-ext-dpcd hook!")
-          else:
-              ma, aux_open, aux_close = m_aux
-              sig = ma.group(1).strip()
-              ret_type = sig.split("wrapTGLReadAUX")[0].replace("XE::", "").replace("static", "").replace("inline", "").strip()
-              aparams = [x.strip() for x in ma.group(2).split(",") if x.strip()]
-              body = src[aux_open + 1:aux_close]
-              print(f"Found wrapTGLReadAUX: ret={ret_type!r} params={aparams}")
-              if "__builtin_return_address" in body:
-                  print("::warning::wrapTGLReadAUX uses __builtin_return_address — skipping lambda wrap!")
-              elif ret_type == "void":
-                  print("::warning::wrapTGLReadAUX returns void — skipping lambda wrap!")
-              else:
-                  idx_triple = None
-                  if len(aparams) >= 4 and "*" not in aparams[1] and "*" in aparams[2] and "*" not in aparams[3]:
-                      idx_triple = (1, 2, 3)
-                  elif len(aparams) >= 5 and "*" not in aparams[2] and "*" in aparams[3] and "*" not in aparams[4]:
-                      idx_triple = (2, 3, 4)
-                  if not idx_triple:
-                      print(f"::warning::wrapTGLReadAUX param layout unrecognized: {aparams}")
-                  else:
-                      a_name = param_name(aparams[idx_triple[0]])
-                      b_name = param_name(aparams[idx_triple[1]])
-                      l_name = param_name(aparams[idx_triple[2]])
-                      assert a_name and b_name and l_name, f"Bad AUX param names: {aparams}"
-                      ok_cond = "wexAuxRet" if "bool" in ret_type else "(wexAuxRet == 0)"
-                      wrapped = (
-                          f"\n\tconst {ret_type} wexAuxRet = [&]() -> {ret_type} {{\n"
-                          f"{body}\n"
-                          f"\t}}();\n"
-                          f"\tif ({ok_cond} && {b_name} && {l_name} > 0) {{\n"
-                          f"\t\twexDPCDOnRead(static_cast<uint32_t>({a_name}), reinterpret_cast<uint8_t *>({b_name}), static_cast<size_t>({l_name}));\n"
-                          f"\t}}\n"
-                          f"\treturn wexAuxRet;\n"
-                      )
-                      src = src[:aux_open + 1] + wrapped + src[aux_close:]
-                      print(f"OK: wrapTGLReadAUX hooked (addr={a_name}, buf={b_name}, len={l_name}, ok={ok_cond})")
+          # 3. wrapTGLReadAUX: STRICT -wex-no-ext-dpcd + WEXDPCDDiag (keeps __builtin_return_address intact!)
+          t_r1 = "captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller),0);"
+          t_r2 = "captureTGLTrainingCaps(port,address,data,length,reinterpret_cast<uintptr_t>(caller),r);"
+          assert src.count(t_r1) == 1, f"Expected 1 staged captureTGLTrainingCaps, got {src.count(t_r1)}"
+          assert src.count(t_r2) == 1, f"Expected 1 post captureTGLTrainingCaps, got {src.count(t_r2)}"
+          src = src.replace(t_r1, "wexDPCDOnRead(address, static_cast<uint8_t *>(data), length);\n\t\t" + t_r1, 1)
+          src = src.replace(t_r2, "if (r == 0) wexDPCDOnRead(address, static_cast<uint8_t *>(data), length);\n\t" + t_r2, 1)
+          print("OK 3: wrapTGLReadAUX patched (-wex-no-ext-dpcd + WEXDPCDDiag)")
 
-          # 5. Wrap wrapTGLWriteAUX for passive WEXWriteDiag (zero modification to writes)
-          m_waux = find_func_def(src, "XE::wrapTGLWriteAUX") or find_func_def(src, "wrapTGLWriteAUX")
-          if not m_waux:
-              print("::warning::wrapTGLWriteAUX not found — skipping WEXWriteDiag hook!")
-          else:
-              mw, w_open, _ = m_waux
-              wparams = [x.strip() for x in mw.group(2).split(",") if x.strip()]
-              print(f"Found wrapTGLWriteAUX: params={wparams}")
-              idx_triple = None
-              if len(wparams) >= 4 and "*" not in wparams[1] and "*" in wparams[2] and "*" not in wparams[3]:
-                  idx_triple = (1, 2, 3)
-              elif len(wparams) >= 5 and "*" not in wparams[2] and "*" in wparams[3] and "*" not in wparams[4]:
-                  idx_triple = (2, 3, 4)
-              if not idx_triple:
-                  print(f"::warning::wrapTGLWriteAUX param layout unrecognized: {wparams}")
-              else:
-                  wa = param_name(wparams[idx_triple[0]])
-                  wb = param_name(wparams[idx_triple[1]])
-                  wl = param_name(wparams[idx_triple[2]])
-                  assert wa and wb and wl, f"Bad WAUX param names: {wparams}"
-                  winject = (
-                      f"\n\tif ({wb} && {wl} > 0) {{\n"
-                      f"\t\twexDPCDOnWrite(static_cast<uint32_t>({wa}), reinterpret_cast<const uint8_t *>({wb}), static_cast<size_t>({wl}));\n"
-                      f"\t}}\n"
-                  )
-                  src = src[:w_open + 1] + winject + src[w_open + 1:]
-                  print(f"OK: wrapTGLWriteAUX passive logger injected (addr={wa}, buf={wb}, len={wl})")
+          # 4. wrapTGLWriteAUX: STRICT passive WEXWriteDiag (first 8 writes)
+          t_w = "uint32_t XE::wrapTGLWriteAUX(void *port, uint32_t address, void *data, uint32_t length) {"
+          assert src.count(t_w) == 1, f"Expected 1 '{t_w}', got {src.count(t_w)}"
+          src = src.replace(
+              t_w,
+              t_w + "\n\tif (data && length > 0) wexDPCDOnWrite(address, reinterpret_cast<const uint8_t *>(data), length);\n",
+              1
+          )
+          print("OK 4: wrapTGLWriteAUX patched (WEXWriteDiag first 8)")
+
+          # 5. WEXKeepWhy inside keepTGLBootLink
+          keep_pos = src.find("bool XE::keepTGLBootLink(")
+          assert keep_pos != -1, "keepTGLBootLink not found"
+          self_pos = src.find("auto self = callbackXE;", keep_pos)
+          assert self_pos != -1, "auto self = callbackXE; not found in keepTGLBootLink"
+          keep_why = """auto self = callbackXE;
+              if (self) {
+                  uint32_t kw_pipe = path ? field<uint32_t>(path, 0x3640) : 0xFFFFFFFFU;
+                  uint32_t kw[8] {
+                      0x4B584557U,
+                      (controller && controller == self->tglObservationController) ? 1U : 0U,
+                      (fb && controller && field<void *>(fb, 0x1d0) == controller) ? 1U : 0U,
+                      kw_pipe,
+                      kw_pipe < 4U ? __atomic_load_n(&tglBootPanels[kw_pipe].phase, __ATOMIC_ACQUIRE) : 0xFFFFFFFFU,
+                      path ? tglPanelDepthPort(field<void *>(path, 0x3648)) : 0xFFFFFFFFU,
+                      kw_pipe < 4U ? tglBootPanels[kw_pipe].firmware.func : 0U,
+                      params ? static_cast<uint32_t *>(params)[1] : 0U
+                  };
+                  if (auto *kw_r = IORegistryEntry::getRegistryRoot()) {
+                      if (auto *kw_d = OSData::withBytes(kw, sizeof(kw))) { kw_r->setProperty("WEXKeepWhy", kw_d); kw_d->release(); }
+                  }
+              }"""
+          end_self = self_pos + len("auto self = callbackXE;")
+          src = src[:self_pos] + keep_why + src[end_self:]
+          print("OK 5: WEXKeepWhy added to keepTGLBootLink")
+
+          # 6. #132 Dell G15 fastset keep at hwRegsNeedUpdate wrapper (-wex-fastset-keep)
+          t_hwr = "if (update) return !keepTGLBootLink(controller,fb,path,params,timing,scaler);"
+          assert src.count(t_hwr) == 1, f"Expected 1 '{t_hwr}', got {src.count(t_hwr)}"
+          fastset_block = r"""if (update) {
+                  if (keepTGLBootLink(controller,fb,path,params,timing,scaler)) return false;
+                  if (wexFastsetKeep() && controller && path && params && timing && callbackXE && callbackXE->orgTGLRegisterRead) {
+                      using Display13FBMemory::field;
+                      auto wf_self = callbackXE;
+                      uint32_t wf_pipe = field<uint32_t>(path, 0x3640);
+                      void *wf_port = field<void *>(path, 0x3648);
+                      uint32_t wf_ddi = wf_port ? tglPanelDepthPort(wf_port) : 0xFFFFFFFFU;
+                      void *wf_access = field<void *>(controller, 0xc40);
+                      WexFastsetDiag wf_diag {};
+                      wf_diag.magic = 0x46584557U; // "WEXF"
+                      wf_diag.calls = __atomic_fetch_add(&wexFastsetCalls, 1U, __ATOMIC_RELAXED) + 1U;
+                      wf_diag.pipe = wf_pipe;
+                      wf_diag.ddi = wf_ddi;
+                      uint32_t wf_r = 0;
+                      if (wf_pipe != 0U || !wf_port || wf_ddi != 0U || !wf_access) {
+                          wf_r |= 1U; // NotPanel
+                      } else {
+                          const auto wf_read = [&](uint32_t reg) {
+                              return FunctionCast(wrapTGLRegisterRead, wf_self->orgTGLRegisterRead)(wf_access, reg);
+                          };
+                          uint32_t wf_func = wf_read(0x60400);
+                          uint32_t wf_conf = wf_read(0x70008);
+                          uint32_t wf_tim[6] {};
+                          for (unsigned i = 0; i < 6; ++i) wf_tim[i] = wf_read(0x60000 + 4 * i);
+                          uint32_t wf_psrc = wf_read(0x6001C);
+                          uint32_t wf_lm = wf_read(0x60040);
+                          uint32_t wf_ln = wf_read(0x60044);
+                          uint32_t wf_buf = wf_read(0x64000);
+                          uint32_t wf_tp = wf_read(0x60540);
+                          uint32_t wf_pp = wf_read(0xC7200);
+                          uint32_t wf_cd = wf_read(0x46070);
+                          uint32_t wf_db = wf_read(0x45008);
+                          uint32_t wf_dc = wf_read(0x45504);
+
+                          const auto *wf_pw = static_cast<const uint8_t *>(params);
+                          uint32_t wf_wfunc = 0, wf_wtim[6] {}, wf_wpsrc = 0;
+                          uint64_t wf_wpclk = 0;
+                          memcpy(&wf_wfunc, wf_pw + 0x4, 4);
+                          for (unsigned i = 0; i < 6; ++i) memcpy(&wf_wtim[i], wf_pw + 0x10 + 4 * i, 4);
+                          memcpy(&wf_wpsrc, wf_pw + 0x28, 4);
+                          memcpy(&wf_wpclk, static_cast<const uint8_t *>(timing) + 0x28, 8);
+
+                          wf_diag.func = wf_func; wf_diag.wantFunc = wf_wfunc;
+                          wf_diag.conf = wf_conf; wf_diag.ddiBuf = wf_buf;
+                          wf_diag.dpTP = wf_tp; wf_diag.ppStatus = wf_pp;
+                          wf_diag.cdclkPLL = wf_cd; wf_diag.dbufS1 = wf_db; wf_diag.dcState = wf_dc;
+                          wf_diag.linkM = wf_lm; wf_diag.linkN = wf_ln;
+                          wf_diag.pipeSrc = wf_psrc; wf_diag.wantPipeSrc = wf_wpsrc;
+                          wf_diag.timing0 = wf_tim[0]; wf_diag.wantTiming0 = wf_wtim[0];
+                          wf_diag.timing3 = wf_tim[3]; wf_diag.wantTiming3 = wf_wtim[3];
+                          wf_diag.pixelClockKHz = static_cast<uint32_t>(wf_wpclk / 1000ULL);
+
+                          uint32_t wf_regs[17] {wf_func,wf_conf,wf_tim[0],wf_tim[1],wf_tim[2],wf_tim[3],wf_tim[4],wf_tim[5],wf_psrc,wf_lm,wf_ln,wf_buf,wf_tp,wf_pp,wf_cd,wf_db,wf_dc};
+                          for (unsigned i = 0; i < 17; ++i) if (wf_regs[i] == ~0U) wf_r |= 2U;
+                          if (!(wf_func & 0x80000000U) || ((wf_func >> 27) & 0xFU) != 1U || ((wf_func >> 24) & 7U) != 2U) wf_r |= 4U;
+                          if ((wf_conf & 0xC0000000U) != 0xC0000000U) wf_r |= 8U;
+                          if ((wf_tim[0] & 0x3FFFU) != (wf_wtim[0] & 0x3FFFU) || (wf_tim[3] & 0x1FFFU) != (wf_wtim[3] & 0x1FFFU)) wf_r |= 0x10U;
+                          for (unsigned i = 0; i < 6; ++i) if (wf_tim[i] != wf_wtim[i]) wf_r |= 0x100U;
+                          if (wf_psrc != wf_wpsrc) wf_r |= 0x200U;
+                          if (wfLanes(wf_func) != wfLanes(wf_wfunc)) wf_r |= 0x400U;
+                          if ((wf_func ^ wf_wfunc) & 0x00700000U) wf_r |= 0x800U;
+                          if (!(wf_buf & 0x80000000U) || (wf_buf & 0x80U) || !wfLanes(wf_func) || wfLanes(wf_buf) != wfLanes(wf_func) ||
+                              !(wf_tp & 0x80000000U) || ((wf_tp >> 8) & 7U) != 3U) wf_r |= 0x20U;
+                          if (!(wf_pp & 0x80000000U) || (wf_cd & 0xC0000000U) != 0xC0000000U || !(wf_db & 0x40000000U)) wf_r |= 0x40U;
+
+                          constexpr uint32_t wf_info = 0x200U | 0x400U;
+                          if (!(wf_r & ~wf_info)) {
+                              uint8_t wf_link[2] {}, wf_stat[3] {};
+                              bool wf_sread = wf_self->orgTGLReadAUX &&
+                                  wrapTGLReadAUX(wf_port, 0x100, wf_link, 2) == 0 &&
+                                  wrapTGLReadAUX(wf_port, 0x202, wf_stat, 3) == 0;
+                              wf_diag.sinkRead = wf_sread ? 1 : 0;
+                              wf_diag.link[0] = wf_link[0]; wf_diag.link[1] = wf_link[1];
+                              wf_diag.stat[0] = wf_stat[0]; wf_diag.stat[1] = wf_stat[1]; wf_diag.stat[2] = wf_stat[2];
+                              uint32_t n = wfLanes(wf_func);
+                              auto okLane = [](uint8_t v) { return (v & 7U) == 7U; };
+                              if (!wf_sread || !n || (wf_link[1] & 0x1FU) != n || !okLane(wf_stat[0]) ||
+                                  (n >= 2U && !okLane(wf_stat[0] >> 4)) ||
+                                  (n == 4U && (!okLane(wf_stat[1]) || !okLane(wf_stat[1] >> 4))) ||
+                                  !(wf_stat[2] & 1U)) wf_r |= 0x80U;
+                              uint64_t symHz = uint64_t(wf_link[0]) * 27000000ULL;
+                              uint64_t m = wf_lm & 0xFFFFFFU, dn = wf_ln & 0xFFFFFFU;
+                              uint64_t liveHz = dn ? (m * symHz / dn) : 0;
+                              if (wf_sread && dn && !wfFuzzyClock(liveHz / 1000ULL, wf_wpclk / 1000ULL)) {
+                                  uint8_t idx = 0, ent[2] {};
+                                  if (wrapTGLReadAUX(wf_port, 0x115, &idx, 1) == 0 && idx <= 7 &&
+                                      wrapTGLReadAUX(wf_port, 0x10U + 2U * idx, ent, 2) == 0) {
+                                      wf_diag.link115 = static_cast<uint8_t>(idx | 0x80U);
+                                      uint64_t altSym = uint64_t((uint32_t(ent[1]) << 8) | ent[0]) * 20000ULL;
+                                      uint64_t altLive = m * altSym / dn;
+                                      if (altSym && wfFuzzyClock(altLive / 1000ULL, wf_wpclk / 1000ULL)) {
+                                          symHz = altSym; liveHz = altLive;
+                                      }
+                                  }
+                              }
+                              wf_diag.liveClockKHz = static_cast<uint32_t>(liveHz / 1000ULL);
+                              if (!wf_sread || !symHz || !dn) {
+                                  wf_r |= 0x4000U;
+                              } else {
+                                  if (!wfFuzzyClock(liveHz / 1000ULL, wf_wpclk / 1000ULL)) wf_r |= 0x2000U;
+                                  uint64_t need = wf_wpclk * wfBpp(wf_func);
+                                  uint64_t have = symHz * 10ULL * n * 8ULL / 10ULL;
+                                  if (!wfBpp(wf_func) || !wf_wpclk || need > have) wf_r |= 0x4000U;
+                              }
+                          }
+                      }
+                      bool wf_hold = !(wf_r & ~(0x200U | 0x400U));
+                      wf_diag.reasons = wf_r;
+                      wf_diag.hold = wf_hold ? 1U : 0U;
+                      if (auto *wf_root = IORegistryEntry::getRegistryRoot()) {
+                          if (auto *wf_d = OSData::withBytes(&wf_diag, sizeof(wf_diag))) {
+                              wf_root->setProperty("WEXFastsetDiag", wf_d);
+                              if (!__atomic_exchange_n(&wexFastsetSavedFirst, 1U, __ATOMIC_ACQ_REL)) {
+                                  wf_root->setProperty("WEXFastsetDiagFirst", wf_d);
+                              }
+                              wf_d->release();
+                          }
+                      }
+                      if (wf_hold) return false;
+                  }
+                  return true;
+              }"""
+          src = src.replace(t_hwr, fastset_block, 1)
+          print("OK 6: #132 fastset keep injected at hwRegsNeedUpdate wrapper (-wex-fastset-keep)")
 
           p.write_text(src, encoding="utf-8")
-          print("ALL PATCHES WRITTEN SUCCESSFULLY")
+          print("ALL 6 EXACT PATCHES APPLIED CLEANLY")
           PY
 
       - name: Build WhateverXe.kext
@@ -340,10 +402,10 @@ jobs:
           KEXT=$(find . -maxdepth 4 -name "WhateverXe.kext" -type d | head -n 1)
           echo "Built: $KEXT"
           test -n "$KEXT"
-          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$PWD/../WhateverXe-0.9.0-NoExtDPCD.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$PWD/../WhateverXe-0.9.0-G15Fix.zip"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WhateverXe-0.9.0-NoExtDPCD
-          path: WhateverXe-0.9.0-NoExtDPCD.zip
+          name: WhateverXe-0.9.0-G15Fix
+          path: WhateverXe-0.9.0-G15Fix.zip
