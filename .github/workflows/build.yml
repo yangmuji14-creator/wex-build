@@ -1,126 +1,349 @@
-name: Build WhateverXe Variant B
+name: Build WhateverXe 0.9.0 (TGL Keep + NoExtDPCD)
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, master]
 
 jobs:
   build:
     runs-on: macos-15-intel
     steps:
-      - name: Fetch dependencies (MacKernelSDK + Lilu 1.7.2)
+      - name: Fetch sources & lf-deng keepfix patch
         run: |
           set -euo pipefail
-          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git "$GITHUB_WORKSPACE/MacKernelSDK"
-          curl -fsSL https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-DEBUG.zip -o "$GITHUB_WORKSPACE/lilu.zip"
-          mkdir -p "$GITHUB_WORKSPACE/lilu_dir"
-          unzip -q "$GITHUB_WORKSPACE/lilu.zip" -d "$GITHUB_WORKSPACE/lilu_dir"
-          test -d "$GITHUB_WORKSPACE/lilu_dir/Lilu.kext/Contents/Resources"
+          git clone --depth 1 --branch 0.9.0 https://github.com/b00t0x/WhateverXe.git wex \
+            || git clone --depth 1 --branch v0.9.0 https://github.com/b00t0x/WhateverXe.git wex
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+          mkdir -p lilu_dir
+          curl -fsSL https://github.com/acidanthera/Lilu/releases/download/1.7.2/Lilu-1.7.2-DEBUG.zip -o lilu.zip
+          unzip -q lilu.zip -d lilu_dir
+          curl -fsSL https://raw.githubusercontent.com/lf-deng/HP-ZHAN66-G4-Hackintosh-Tahoe/main/Patches/tgl-edp-keep-rateset-0.9.0.patch -o keep.patch
+          git -C wex apply --check "$PWD/keep.patch"
+          git -C wex apply "$PWD/keep.patch"
+          echo "=== lf-deng keepfix applied cleanly ==="
 
       - name: Diagnose 0.9.0 AUX & BootDepth gates
-        continue-on-error: true
         run: |
-          git clone --depth 1 --branch 0.9.0 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a" \
-            || git clone --depth 1 https://github.com/b00t0x/WhateverXe.git "$GITHUB_WORKSPACE/wex-a"
-          echo "=== TGLBootstrapAUXReady / TGLBootDepth / wex-tgl-edp-keep ==="
-          grep -rn -C 2 -E "TGLBootstrapAUXReady|TGLBootDepth|wex-tgl-edp-keep" "$GITHUB_WORKSPACE/wex-a/WhateverXe" || true
+          set -u
+          echo "=== grep markers in kern_xe.cpp ==="
+          grep -nE "wrapTGLRegisterRead|wrapTGLReadAUX|wrapTGLWriteAUX|TGLBootDepth|keepTGL|hwRegsNeedUpdate|TGLBootstrapAUXReady|TGLPanelDepth|XE::init\(" wex/WhateverXe/kern_xe.cpp | head -n 120 || true
+          echo "=== grep TGLBootDepth/keepTGL context ==="
+          for ln in $(grep -nE "TGLBootDepthKept|TGLBootDepthEnd" wex/WhateverXe/kern_xe.cpp | cut -d: -f1 | head -n 6); do
+            s=$((ln > 25 ? ln - 25 : 1))
+            e=$((ln + 15))
+            echo "--- lines $s..$e ---"
+            sed -n "${s},${e}p" wex/WhateverXe/kern_xe.cpp
+          done
+          echo "=== wrapTGLReadAUX/WriteAUX headers ==="
+          for pat in "wrapTGLReadAUX" "wrapTGLWriteAUX"; do
+            for ln in $(grep -nE "XE::${pat}\(" wex/WhateverXe/kern_xe.cpp | cut -d: -f1 | head -n 3); do
+              e=$((ln + 20))
+              echo "--- ${pat} lines $ln..$e ---"
+              sed -n "${ln},${e}p" wex/WhateverXe/kern_xe.cpp
+            done
+          done
 
-      - name: Clone rodgod-rr/WhateverXe (modo3-oficial-090)
+      - name: Patch -wex-skip-gputicks (strict) + -wex-no-ext-dpcd + passive diag
         run: |
-          set -euo pipefail
-          git clone --depth 1 --branch modo3-oficial-090 https://github.com/rodgod-rr/WhateverXe.git "$GITHUB_WORKSPACE/wex-b"
-
-      - name: Inject -wex-skip-gputicks safely
-        run: |
-          set -euo pipefail
           python3 - <<'PY'
           import pathlib, re, sys
 
-          p = pathlib.Path("wex-b/WhateverXe/kern_xe.cpp")
+          p = pathlib.Path("wex/WhateverXe/kern_xe.cpp")
           src = p.read_text(encoding="utf-8")
 
-          if "wex-skip-gputicks" in src:
-              print("Already contains wex-skip-gputicks")
-              sys.exit(0)
-
-          m = re.search(r'\b(?:XE::)?wrapTGLRegisterRead\s*\(([^)]*)\)\s*(?:const\s*)?\{', src)
-          if not m:
-              print("ERROR: wrapTGLRegisterRead definition not found!")
-              for i, line in enumerate(src.splitlines(), 1):
-                  if "wrapTGLRegisterRead" in line:
-                      print(f"  line {i}: {line}")
-              sys.exit(1)
-
-          print("FOUND SIG:", m.group(0).replace("\n", " "))
-          raw_params = re.sub(r'/\*.*?\*/', '', m.group(1), flags=re.S)
-          raw_params = re.sub(r'//.*', '', raw_params)
-          params = [x.strip() for x in raw_params.split(",") if x.strip()]
-          print("PARAMS:", params)
-          if len(params) < 2:
-              sys.exit(f"ERROR: expected >= 2 params, got {params}")
-
-          p2 = params[1].split("=")[0].strip()
-          if "*" in p2:
-              sys.exit(f"ERROR: 2nd param looks like a pointer: {p2}")
-          ids = re.findall(r'[A-Za-z_]\w*', p2)
-          if not ids:
-              sys.exit(f"ERROR: no identifier in 2nd param: {p2}")
-          reg = ids[-1]
-          bad = {
-              "long", "int", "unsigned", "signed", "const", "volatile",
-              "short", "char", "void", "uint8_t", "uint16_t", "uint32_t",
-              "uint64_t", "int32_t", "int64_t", "size_t", "UInt32", "UInt64",
-              "mach_vm_address_t", "uintptr_t",
+          CPP_KEYWORDS = {
+              "void","int","unsigned","signed","long","short","char","bool",
+              "uint8_t","uint16_t","uint32_t","uint64_t","int32_t","int64_t",
+              "size_t","ssize_t","const","static","volatile","register",
+              "struct","class","enum","auto","IOReturn","kern_return_t"
           }
-          if reg in bad:
-              sys.exit(f"ERROR: extracted keyword '{reg}' from {params}")
 
-          inject = (
-              "\n"
-              "\tstatic int wexSkipGPUTicksState = -1;\n"
-              "\tif (__builtin_expect(__atomic_load_n(&wexSkipGPUTicksState, __ATOMIC_RELAXED) < 0, 0)) {\n"
-              "\t\tconst bool skip = checkKernelArgument(\"-wex-skip-gputicks\");\n"
-              "\t\t__atomic_store_n(&wexSkipGPUTicksState, skip ? 1 : 0, __ATOMIC_RELAXED);\n"
+          def find_matching_brace(text, open_idx):
+              assert text[open_idx] == "{"
+              depth = 1
+              i = open_idx + 1
+              n = len(text)
+              while i < n and depth > 0:
+                  c = text[i]
+                  nxt = text[i+1] if i + 1 < n else ""
+                  if c == "/" and nxt == "/":
+                      i += 2
+                      while i < n and text[i] != "\n":
+                          i += 1
+                  elif c == "/" and nxt == "*":
+                      i += 2
+                      while i + 1 < n and not (text[i] == "*" and text[i+1] == "/"):
+                          i += 1
+                      i += 2
+                  elif c in ('"', "'"):
+                      q = c
+                      i += 1
+                      while i < n:
+                          if text[i] == "\\":
+                              i += 2
+                          elif text[i] == q:
+                              i += 1
+                              break
+                          else:
+                              i += 1
+                  elif c == "{":
+                      depth += 1
+                      i += 1
+                  elif c == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return i
+                      i += 1
+                  else:
+                      i += 1
+              raise RuntimeError("Unmatched brace")
+
+          def param_name(param):
+              param = param.split("=")[0].strip()
+              toks = re.findall(r"[A-Za-z_]\w*", param)
+              if not toks:
+                  return None
+              name = toks[-1]
+              if name in CPP_KEYWORDS:
+                  return None
+              return name
+
+          def find_func_def(text, func_name):
+              pat = re.compile(rf"^[ \t]*([^\n;{{}}]*?\b{re.escape(func_name)}\s*\(([^)]*)\)[^{{;]*)\{{", re.MULTILINE)
+              for m in pat.finditer(text):
+                  head = m.group(1).strip()
+                  if head.startswith(("return ", "if ", "if(", "while ", "for ")):
+                      continue
+                  if "=" in head.split(func_name)[0]:
+                      continue
+                  open_idx = m.end() - 1
+                  close_idx = find_matching_brace(text, open_idx)
+                  return m, open_idx, close_idx
+              return None
+
+          # 1. Insert atomic helper block right before the first XE:: method definition
+          helper = r"""
+          // === WEX G15 5511 patch helpers (lock-free POD, zero extra AUX calls) ===
+          static int wexSkipGPUTicksState = 0; // 0=unset, 1=off, 2=on
+          static int wexNoExtDPCDState = 0;    // 0=unset, 1=off, 2=on
+          static uint8_t wexDPCD000[16] {};
+          static uint8_t wexDPCD2200[16] {};
+          static uint8_t wexDPCD100[16] {};
+          static uint8_t wexDPCD202[6] {};
+          static uint32_t wexDPCD000Mask = 0;
+          static uint32_t wexDPCD2200Mask = 0;
+          static uint32_t wexDPCDMaskedCount = 0;
+          static uint32_t wexDPCDReadCalls = 0;
+          static uint8_t wexWriteLog[4 + 4 * 8] {'W','E','X','W'};
+          static uint32_t wexWriteLogCount = 0;
+
+          static bool wexCheckFlag(int *state, const char *flag) {
+              int s = __atomic_load_n(state, __ATOMIC_ACQUIRE);
+              if (!s) {
+                  s = checkKernelArgument(flag) ? 2 : 1;
+                  __atomic_store_n(state, s, __ATOMIC_RELEASE);
+              }
+              return s == 2;
+          }
+          static bool wexSkipGPUTicks() { return wexCheckFlag(&wexSkipGPUTicksState, "-wex-skip-gputicks"); }
+          static bool wexNoExtDPCD() { return wexCheckFlag(&wexNoExtDPCDState, "-wex-no-ext-dpcd"); }
+
+          static void wexPublishDPCDDiag() {
+              uint8_t diag[72] {};
+              diag[0] = 'W'; diag[1] = 'E'; diag[2] = 'X'; diag[3] = 'D';
+              uint32_t mc = __atomic_load_n(&wexDPCDMaskedCount, __ATOMIC_RELAXED);
+              uint32_t bm = __atomic_load_n(&wexDPCD000Mask, __ATOMIC_RELAXED);
+              uint32_t em = __atomic_load_n(&wexDPCD2200Mask, __ATOMIC_RELAXED);
+              uint32_t rc = __atomic_load_n(&wexDPCDReadCalls, __ATOMIC_RELAXED);
+              memcpy(&diag[4], &mc, 4);
+              memcpy(&diag[8], &bm, 4);
+              memcpy(&diag[12], &em, 4);
+              memcpy(&diag[16], wexDPCD000, 16);
+              memcpy(&diag[32], wexDPCD2200, 16);
+              memcpy(&diag[48], wexDPCD100, 16);
+              memcpy(&diag[64], wexDPCD202, 6);
+              diag[70] = wexNoExtDPCD() ? 1 : 0;
+              diag[71] = rc > 255U ? 255U : static_cast<uint8_t>(rc);
+              if (auto *root = IORegistryEntry::getRegistryRoot()) {
+                  if (auto *d = OSData::withBytes(diag, sizeof(diag))) {
+                      root->setProperty("WEXDPCDDiag", d);
+                      d->release();
+                  }
+              }
+          }
+
+          static void wexDPCDOnRead(uint32_t addr, uint8_t *buf, size_t len) {
+              __atomic_fetch_add(&wexDPCDReadCalls, 1U, __ATOMIC_RELAXED);
+              if (!buf || len == 0 || len > 256) return;
+              bool touched = false;
+              for (size_t i = 0; i < len; ++i) {
+                  uint32_t reg = addr + static_cast<uint32_t>(i);
+                  if (reg <= 0x000FU) {
+                      wexDPCD000[reg] = buf[i];
+                      __atomic_fetch_or(&wexDPCD000Mask, 1U << reg, __ATOMIC_RELEASE);
+                      touched = true;
+                  } else if (reg >= 0x2200U && reg <= 0x220FU) {
+                      uint32_t off = reg - 0x2200U;
+                      wexDPCD2200[off] = buf[i];
+                      __atomic_fetch_or(&wexDPCD2200Mask, 1U << off, __ATOMIC_RELEASE);
+                      touched = true;
+                  } else if (reg >= 0x0100U && reg <= 0x010FU) {
+                      wexDPCD100[reg - 0x0100U] = buf[i];
+                      touched = true;
+                  } else if (reg >= 0x0202U && reg <= 0x0207U) {
+                      wexDPCD202[reg - 0x0202U] = buf[i];
+                      touched = true;
+                  }
+              }
+              uint32_t bm = __atomic_load_n(&wexDPCD000Mask, __ATOMIC_ACQUIRE);
+              if (wexNoExtDPCD() && (bm & (1U << 0x0EU)) && !(wexDPCD000[0x0EU] & 0x80U)) {
+                  for (size_t i = 0; i < len; ++i) {
+                      uint32_t reg = addr + static_cast<uint32_t>(i);
+                      if (reg >= 0x2200U && reg <= 0x220FU) {
+                          uint32_t off = reg - 0x2200U;
+                          if (bm & (1U << off)) {
+                              buf[i] = wexDPCD000[off];
+                              __atomic_fetch_add(&wexDPCDMaskedCount, 1U, __ATOMIC_RELAXED);
+                              touched = true;
+                          }
+                      }
+                  }
+              }
+              if (touched) wexPublishDPCDDiag();
+          }
+
+          static void wexDPCDOnWrite(uint32_t addr, const uint8_t *buf, size_t len) {
+              if (!buf || len == 0) return;
+              if (addr + len <= 0x0100U || addr >= 0x0120U) return;
+              uint32_t idx = __atomic_fetch_add(&wexWriteLogCount, 1U, __ATOMIC_RELAXED) % 4U;
+              uint8_t *rec = &wexWriteLog[4 + idx * 8];
+              memcpy(rec, &addr, 4);
+              rec[4] = rec[5] = rec[6] = rec[7] = 0;
+              for (size_t i = 0; i < len && i < 4; ++i) rec[4 + i] = buf[i];
+              if (auto *root = IORegistryEntry::getRegistryRoot()) {
+                  if (auto *d = OSData::withBytes(wexWriteLog, sizeof(wexWriteLog))) {
+                      root->setProperty("WEXWriteDiag", d);
+                      d->release();
+                  }
+              }
+          }
+          // === end WEX G15 5511 patch helpers ===
+          """
+
+          m_first = re.search(r"^[ \t]*[^\n;{}]*\bXE::[A-Za-z_]\w*\s*\(", src, re.MULTILINE)
+          assert m_first, "Could not find first XE:: method definition"
+          src = src[:m_first.start()] + helper + "\n" + src[m_first.start():]
+
+          # 2. Publish flags inside XE::init()
+          m_init = find_func_def(src, "XE::init")
+          assert m_init, "Could not find XE::init()"
+          _, init_open, _ = m_init
+          init_inject = (
+              "\n\tif (auto *wexRoot = IORegistryEntry::getRegistryRoot()) {\n"
+              "\t\twexRoot->setProperty(\"WhateverXeSkipGPUTicks\", wexSkipGPUTicks() ? kOSBooleanTrue : kOSBooleanFalse);\n"
+              "\t\twexRoot->setProperty(\"WhateverXeNoExtDPCD\", wexNoExtDPCD() ? kOSBooleanTrue : kOSBooleanFalse);\n"
               "\t}\n"
-              f"\tif (__atomic_load_n(&wexSkipGPUTicksState, __ATOMIC_RELAXED) == 1 && static_cast<uint64_t>({reg}) == 0x2910U) return 0;\n"
           )
+          src = src[:init_open + 1] + init_inject + src[init_open + 1:]
+          print("OK: XE::init() property publish injected")
 
-          pos = m.end()
-          src = src[:pos] + inject + src[pos:]
+          # 3. STRICT: inject -wex-skip-gputicks at top of wrapTGLRegisterRead
+          m_reg = find_func_def(src, "XE::wrapTGLRegisterRead")
+          if not m_reg:
+              m_reg = find_func_def(src, "wrapTGLRegisterRead")
+          assert m_reg, "FATAL: wrapTGLRegisterRead not found!"
+          mr, reg_open, _ = m_reg
+          rparams = [x.strip() for x in mr.group(2).split(",") if x.strip()]
+          assert len(rparams) >= 2, f"FATAL: unexpected wrapTGLRegisterRead params: {rparams}"
+          off_name = param_name(rparams[1])
+          assert off_name and off_name not in CPP_KEYWORDS, f"FATAL: bad offset param from {rparams[1]!r}"
+          src = src[:reg_open + 1] + f"\n\tif (wexSkipGPUTicks() && {off_name} == 0x2910U) return 0;\n" + src[reg_open + 1:]
+          print(f"OK (STRICT): -wex-skip-gputicks injected using offset param '{off_name}' in {mr.group(1).strip()}")
 
-          mi = re.search(r'\bvoid\s+XE::init\s*\(\s*\)\s*\{', src)
-          if mi:
-              pub = (
-                  "\n"
-                  "\tif (checkKernelArgument(\"-wex-skip-gputicks\")) {\n"
-                  "\t\tif (auto *res = IOService::getResourceService()) {\n"
-                  "\t\t\tres->setProperty(\"WhateverXeSkipGPUTicks\", kOSBooleanTrue);\n"
-                  "\t\t}\n"
-                  "\t}\n"
-              )
-              src = src[:mi.end()] + pub + src[mi.end():]
-              print("Published WhateverXeSkipGPUTicks in XE::init()")
+          # 4. Wrap wrapTGLReadAUX for -wex-no-ext-dpcd + WEXDPCDDiag
+          m_aux = find_func_def(src, "XE::wrapTGLReadAUX") or find_func_def(src, "wrapTGLReadAUX")
+          if not m_aux:
+              print("::warning::wrapTGLReadAUX not found — skipping -wex-no-ext-dpcd hook!")
+          else:
+              ma, aux_open, aux_close = m_aux
+              sig = ma.group(1).strip()
+              ret_type = sig.split("wrapTGLReadAUX")[0].replace("XE::", "").replace("static", "").replace("inline", "").strip()
+              aparams = [x.strip() for x in ma.group(2).split(",") if x.strip()]
+              body = src[aux_open + 1:aux_close]
+              print(f"Found wrapTGLReadAUX: ret={ret_type!r} params={aparams}")
+              if "__builtin_return_address" in body:
+                  print("::warning::wrapTGLReadAUX uses __builtin_return_address — skipping lambda wrap!")
+              elif ret_type == "void":
+                  print("::warning::wrapTGLReadAUX returns void — skipping lambda wrap!")
+              else:
+                  idx_triple = None
+                  if len(aparams) >= 4 and "*" not in aparams[1] and "*" in aparams[2] and "*" not in aparams[3]:
+                      idx_triple = (1, 2, 3)
+                  elif len(aparams) >= 5 and "*" not in aparams[2] and "*" in aparams[3] and "*" not in aparams[4]:
+                      idx_triple = (2, 3, 4)
+                  if not idx_triple:
+                      print(f"::warning::wrapTGLReadAUX param layout unrecognized: {aparams}")
+                  else:
+                      a_name = param_name(aparams[idx_triple[0]])
+                      b_name = param_name(aparams[idx_triple[1]])
+                      l_name = param_name(aparams[idx_triple[2]])
+                      assert a_name and b_name and l_name, f"Bad AUX param names: {aparams}"
+                      ok_cond = "wexAuxRet" if "bool" in ret_type else "(wexAuxRet == 0)"
+                      wrapped = (
+                          f"\n\tconst {ret_type} wexAuxRet = [&]() -> {ret_type} {{\n"
+                          f"{body}\n"
+                          f"\t}}();\n"
+                          f"\tif ({ok_cond} && {b_name} && {l_name} > 0) {{\n"
+                          f"\t\twexDPCDOnRead(static_cast<uint32_t>({a_name}), reinterpret_cast<uint8_t *>({b_name}), static_cast<size_t>({l_name}));\n"
+                          f"\t}}\n"
+                          f"\treturn wexAuxRet;\n"
+                      )
+                      src = src[:aux_open + 1] + wrapped + src[aux_close:]
+                      print(f"OK: wrapTGLReadAUX hooked (addr={a_name}, buf={b_name}, len={l_name}, ok={ok_cond})")
+
+          # 5. Wrap wrapTGLWriteAUX for passive WEXWriteDiag (zero modification to writes)
+          m_waux = find_func_def(src, "XE::wrapTGLWriteAUX") or find_func_def(src, "wrapTGLWriteAUX")
+          if not m_waux:
+              print("::warning::wrapTGLWriteAUX not found — skipping WEXWriteDiag hook!")
+          else:
+              mw, w_open, _ = m_waux
+              wparams = [x.strip() for x in mw.group(2).split(",") if x.strip()]
+              print(f"Found wrapTGLWriteAUX: params={wparams}")
+              idx_triple = None
+              if len(wparams) >= 4 and "*" not in wparams[1] and "*" in wparams[2] and "*" not in wparams[3]:
+                  idx_triple = (1, 2, 3)
+              elif len(wparams) >= 5 and "*" not in wparams[2] and "*" in wparams[3] and "*" not in wparams[4]:
+                  idx_triple = (2, 3, 4)
+              if not idx_triple:
+                  print(f"::warning::wrapTGLWriteAUX param layout unrecognized: {wparams}")
+              else:
+                  wa = param_name(wparams[idx_triple[0]])
+                  wb = param_name(wparams[idx_triple[1]])
+                  wl = param_name(wparams[idx_triple[2]])
+                  assert wa and wb and wl, f"Bad WAUX param names: {wparams}"
+                  winject = (
+                      f"\n\tif ({wb} && {wl} > 0) {{\n"
+                      f"\t\twexDPCDOnWrite(static_cast<uint32_t>({wa}), reinterpret_cast<const uint8_t *>({wb}), static_cast<size_t>({wl}));\n"
+                      f"\t}}\n"
+                  )
+                  src = src[:w_open + 1] + winject + src[w_open + 1:]
+                  print(f"OK: wrapTGLWriteAUX passive logger injected (addr={wa}, buf={wb}, len={wl})")
 
           p.write_text(src, encoding="utf-8")
-          print(f"SUCCESS: injected guard using param '{reg}'")
+          print("ALL PATCHES WRITTEN SUCCESSFULLY")
           PY
-          echo "=== Verify injected lines ==="
-          grep -n -C 1 -E "wex-skip-gputicks|0x2910U" "$GITHUB_WORKSPACE/wex-b/WhateverXe/kern_xe.cpp"
 
-      - name: Build Variant B
+      - name: Build WhateverXe.kext
         run: |
           set -euo pipefail
-          cd "$GITHUB_WORKSPACE/wex-b"
-          python3 tools/build.py --sdk "$GITHUB_WORKSPACE/MacKernelSDK" --lilu "$GITHUB_WORKSPACE/lilu_dir/Lilu.kext" --release
-          KEXT="$(find build -maxdepth 3 -type d -name 'WhateverXe.kext' | head -n 1)"
+          cd wex
+          python3 tools/build.py --sdk "$PWD/../MacKernelSDK" --lilu "$PWD/../lilu_dir/Lilu.kext" --release
+          KEXT=$(find . -maxdepth 4 -name "WhateverXe.kext" -type d | head -n 1)
+          echo "Built: $KEXT"
           test -n "$KEXT"
-          echo "Found built kext: $KEXT"
-          ditto -c -k --keepParent "$KEXT" "$GITHUB_WORKSPACE/WhateverXe-0.9.0-rodgod-gputicks.kext.zip"
-          ls -lh "$GITHUB_WORKSPACE/WhateverXe-0.9.0-rodgod-gputicks.kext.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$PWD/../WhateverXe-0.9.0-NoExtDPCD.zip"
 
-      - name: Upload Variant B
+      - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WhateverXe-0.9.0-rodgod-gputicks
-          path: ${{ github.workspace }}/WhateverXe-0.9.0-rodgod-gputicks.kext.zip
+          name: WhateverXe-0.9.0-NoExtDPCD
+          path: WhateverXe-0.9.0-NoExtDPCD.zip
