@@ -26,7 +26,7 @@ jobs:
 
       - name: Patch NMIntelFB (0009-0016 adapted to v3.4.1)
         run: |
- awk '{print} END{print " "; print " #ifdef NMINTELFB_VIRTUAL"}' <<'PATCHEOF' | sed 's/@@ -1308,3 +1398,319 @@/@@ -1308,5 +1398,321 @@/' | patch -p1 -F 0 -d nm/kexts/NMIntelFB
+          awk '{print} END{print " "; print " #ifdef NMINTELFB_VIRTUAL"}' <<'PATCHEOF' | sed 's/@@ -1308,3 +1398,319 @@/@@ -1308,5 +1398,321 @@/' | patch -p1 -F 0 -d nm/kexts/NMIntelFB
           --- a/intelfb.cpp
           +++ b/intelfb.cpp
           @@ -22,2 +22,9 @@
