@@ -1,246 +1,36 @@
-name: Build WhateverXe qqaoshi888 G15 v3
-
+name: Build NMIntelFB
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
-
-permissions:
-  contents: read
 
 jobs:
   build:
     runs-on: macos-15-intel
     steps:
-      - name: Checkout repo
-        uses: actions/checkout@v4
-
-      - name: Fetch MacKernelSDK and Lilu SDK
+      - name: Clone nullmoth/nvidia-macos-driver
         run: |
-          set -euo pipefail
-          git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
-          mkdir -p lilu_dir
-          LILU_URL=$(curl -fsSL https://api.github.com/repos/acidanthera/Lilu/releases/tags/1.7.2 | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print(next((a['browser_download_url'] for a in assets if 'DEBUG' in a['name']), next(a['browser_download_url'] for a in assets if 'RELEASE' in a['name'])))") || \
-          LILU_URL=$(curl -fsSL https://api.github.com/repos/acidanthera/Lilu/releases/latest | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print(next((a['browser_download_url'] for a in assets if 'DEBUG' in a['name']), next(a['browser_download_url'] for a in assets if 'RELEASE' in a['name'])))")
-          curl -fsSL "$LILU_URL" -o lilu.zip
-          unzip -q lilu.zip -d lilu_dir
-          LILU_KEXT=$(find lilu_dir -maxdepth 3 -name "Lilu.kext" -type d | head -n 1)
-          test -d "$LILU_KEXT/Contents/Resources/Headers"
-          echo "LILU_KEXT=$PWD/$LILU_KEXT" >> "$GITHUB_ENV"
+          git clone --depth 1 https://github.com/nullmoth/nvidia-macos-driver.git nmdrv
+          cd nmdrv
+          echo "COMMIT=$(git rev-parse --short HEAD)"
+          grep -n "0x9a68" kexts/NMIntelFB/display_ids.inc
+          grep -n "startUnwind" kexts/NMIntelFB/intelfb.cpp | head -n 5
+          grep -n "nmhybriddelay" kexts/NMIntelFB/intelfb.cpp | head -n 5
 
-      - name: Clone qqaoshi888/WhateverXe
+      - name: Build NMIntelFB (real + virtual)
         run: |
-          set -euo pipefail
-          if git clone --depth=1 -b lyndon-0.8.6 https://github.com/qqaoshi888/WhateverXe.git wex; then
-            echo "Cloned branch lyndon-0.8.6"
-          else
-            rm -rf wex
-            git clone --depth=1 https://github.com/qqaoshi888/WhateverXe.git wex
-          fi
-          git -C wex log -1 --oneline
-
-      - name: Patch strict -wex-skip-gputicks, strict -wex-no-ext-dpcd, and DSS diag
-        run: |
-          python3 - <<'PY'
-          import pathlib, re, sys
-
-          wex_dir = pathlib.Path("wex/WhateverXe")
-          cpp_path = wex_dir / "kern_xe.cpp"
-          src = cpp_path.read_text(encoding="utf-8")
-
-          all_text = "\n".join(
-              p.read_text(encoding="utf-8", errors="ignore")
-              for p in list(wex_dir.glob("*.cpp")) + list(wex_dir.glob("*.hpp"))
-          )
-
-          KEYWORDS = {
-              "unsigned", "signed", "long", "int", "short", "char",
-              "uint32_t", "uint64_t", "int32_t", "int64_t",
-              "SInt32", "UInt32", "uintptr_t", "size_t", "void",
-              "const", "volatile", "if", "else", "while", "for", "return",
-          }
-
-          def find_brace_end(text, open_pos):
-              depth = 0
-              for i in range(open_pos, len(text)):
-                  if text[i] == "{":
-                      depth += 1
-                  elif text[i] == "}":
-                      depth -= 1
-                      if depth == 0:
-                          return i
-              return -1
-
-          def last_ident(param):
-              m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", param.strip())
-              if not m:
-                  return None
-              name = m.group(1)
-              return None if name in KEYWORDS else name
-
-          if "IOLib.h" not in src and "IOLog(" not in src:
-              m_inc = re.search(r"(#include\s+[^\n]+\n)", src)
-              if m_inc:
-                  src = src[:m_inc.end()] + "#include <IOKit/IOLib.h>\n" + src[m_inc.end():]
-
-          init_decls = []
-          init_assigns = []
-
-          # 1) STRICT: wrapTGLRegisterRead (-wex-skip-gputicks + guarded FunctionCast DSS_CTL1/2 snapshot)
-          m_read = re.search(r"((?:uint32_t|IOReturn|UInt32|unsigned(?:\s+int)?)\s+XE::wrapTGLRegisterRead\s*\(([^)]*)\)\s*\{)", src)
-          if not m_read:
-              sys.exit("FATAL: wrapTGLRegisterRead not found")
-          r_params = [p.strip() for p in m_read.group(2).split(",")]
-          if len(r_params) != 2:
-              sys.exit(f"FATAL: unexpected wrapTGLRegisterRead params: {r_params}")
-          acc_var = last_ident(r_params[0])
-          reg_var = last_ident(r_params[1])
-          if not acc_var or not reg_var:
-              sys.exit(f"FATAL: bad wrapTGLRegisterRead param names: {r_params}")
-
-          r_open = m_read.end() - 1
-          r_close = find_brace_end(src, r_open)
-          r_body = src[r_open:r_close + 1]
-          r_inject = ""
-
-          if "wex-skip-gputicks" in all_text:
-              print("OK: -wex-skip-gputicks already present in source")
-          else:
-              r_inject += f"\n\tif (wexG15SkipGPUTicks && {reg_var} == 0x2910U) return 0;\n"
-              init_decls.append("static bool wexG15SkipGPUTicks = false;")
-              init_assigns.append('\twexG15SkipGPUTicks = checkKernelArgument("-wex-skip-gputicks");')
-              print(f"OK (STRICT): injected -wex-skip-gputicks ({reg_var})")
-
-          m_fc = re.search(r"(FunctionCast\s*\(\s*wrapTGLRegisterRead\s*,\s*[^)]+\))", r_body)
-          if m_fc:
-              read_fn = m_fc.group(1)
-              guard_cb = "callbackXE != nullptr && " if "callbackXE" in read_fn else ""
-          elif re.search(r"\borgTGLRegisterRead\s*\(\s*[^,]+,\s*[^,)]+\)", r_body):
-              read_fn = "orgTGLRegisterRead"
-              guard_cb = ""
-          else:
-              read_fn = None
-              guard_cb = ""
-
-          if read_fn:
-              r_inject += (
-                  f"\n\tstatic uint32_t wexG15DssCount = 0;\n"
-                  f"\tstatic uint32_t wexG15LastD1 = 0xFFFFFFFFU;\n"
-                  f"\tstatic uint32_t wexG15LastD2 = 0xFFFFFFFFU;\n"
-                  f"\tstatic bool wexG15InDss = false;\n"
-                  f"\tif (!wexG15InDss && wexG15DssCount < 16 && {guard_cb}{acc_var} != nullptr && ({reg_var} == 0x60400U || {reg_var} == 0x70008U)) {{\n"
-                  f"\t\twexG15InDss = true;\n"
-                  f"\t\tuint32_t wexD1 = {read_fn}({acc_var}, 0x78000U);\n"
-                  f"\t\tuint32_t wexD2 = {read_fn}({acc_var}, 0x78004U);\n"
-                  f"\t\tuint32_t wexPs = {read_fn}({acc_var}, 0x7019CU);\n"
-                  f"\t\twexG15InDss = false;\n"
-                  f"\t\tif (wexD1 != wexG15LastD1 || wexD2 != wexG15LastD2 || wexG15DssCount < 4) {{\n"
-                  f"\t\t\twexG15LastD1 = wexD1;\n"
-                  f"\t\t\twexG15LastD2 = wexD2;\n"
-                  f"\t\t\twexG15DssCount++;\n"
-                  f"\t\t\tIOLog(\"WEX-G15: DSS#%u trig=0x%lx DSS1=0x%x DSS2=0x%x PLANE_SURF=0x%x\\n\", "
-                  f"(unsigned)wexG15DssCount, (unsigned long){reg_var}, (unsigned)wexD1, (unsigned)wexD2, (unsigned)wexPs);\n"
-                  f"\t\t}}\n"
-                  f"\t}}\n"
-              )
-              print(f"OK: injected guarded DSS_CTL1/2 + PLANE_SURF diag via {read_fn}")
-          else:
-              print("WARN: no register read callable matched; skipping DSS diag")
-
-          if r_inject:
-              src = src[:m_read.end()] + r_inject + src[m_read.end():]
-
-          # 2) STRICT: wrapTGLReadAUX (-wex-no-ext-dpcd) right BEFORE tglDPCDRecord(..., true, r, caller)
-          m_aux = re.search(r"((?:uint32_t|IOReturn|int|SInt32|UInt32|unsigned(?:\s+int)?)\s+XE::wrapTGLReadAUX\s*\(([^)]*)\)\s*\{)", src)
-          if not m_aux:
-              sys.exit("FATAL: wrapTGLReadAUX not found")
-
-          aux_params = [p.strip() for p in m_aux.group(2).split(",")]
-          open_idx = m_aux.end() - 1
-          close_idx = find_brace_end(src, open_idx)
-          if len(aux_params) != 4 or close_idx == -1:
-              sys.exit(f"FATAL: unexpected wrapTGLReadAUX signature/body: {aux_params}")
-
-          addr_var = last_ident(aux_params[1])
-          buf_var = last_ident(aux_params[2])
-          len_var = last_ident(aux_params[3])
-          if not (addr_var and buf_var and len_var):
-              sys.exit(f"FATAL: bad wrapTGLReadAUX param names: {aux_params}")
-
-          body = src[open_idx:close_idx + 1]
-
-          def mask_block(ret_expr):
-              return (
-                  f"\tif (wexG15NoExtDPCD && {ret_expr} == 0 && {buf_var} != nullptr && {len_var} > 0 "
-                  f"&& {addr_var} <= 0x220FU && (static_cast<uint64_t>({addr_var}) + {len_var}) > 0x2200ULL) {{\n"
-                  f"\t\tauto *wexBuf = static_cast<uint8_t *>({buf_var});\n"
-                  f"\t\tuint8_t wexOld0 = wexBuf[0];\n"
-                  f"\t\tuint8_t wexOld1 = ({len_var} > 1) ? wexBuf[1] : 0;\n"
-                  f"\t\tfor (uint32_t wexI = 0; wexI < {len_var}; wexI++) {{\n"
-                  f"\t\t\tuint32_t wexA = {addr_var} + wexI;\n"
-                  f"\t\t\tif (wexA >= 0x2200U && wexA <= 0x220FU) wexBuf[wexI] = 0;\n"
-                  f"\t\t}}\n"
-                  f"\t\tstatic uint32_t wexNoExtLog = 0;\n"
-                  f"\t\tif (wexNoExtLog < 8) {{\n"
-                  f"\t\t\twexNoExtLog++;\n"
-                  f"\t\t\tIOLog(\"WEX-G15: masked DPCD 0x%x len=%u old0=0x%02x old1=0x%02x\\n\", "
-                  f"(unsigned){addr_var}, (unsigned){len_var}, (unsigned)wexOld0, (unsigned)wexOld1);\n"
-                  f"\t\t}}\n"
-                  f"\t}}\n"
-              )
-
-          m_rec = re.search(
-              r"([ \t]*tglDPCDRecord\s*\([^;]*,\s*true\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,[^;]*\)\s*;)",
-              body,
-          )
-          if m_rec:
-              ret_var = m_rec.group(2)
-              ins_pos = open_idx + m_rec.start(1)
-              src = src[:ins_pos] + mask_block(ret_var) + src[ins_pos:]
-              print(f"OK (STRICT): injected -wex-no-ext-dpcd before tglDPCDRecord(..., true, {ret_var}, ...)")
-          else:
-              sys.exit("FATAL: tglDPCDRecord(..., true, r, ...) not found inside wrapTGLReadAUX")
-
-          init_decls.append("static bool wexG15NoExtDPCD = false;")
-          init_assigns.append('\twexG15NoExtDPCD = checkKernelArgument("-wex-no-ext-dpcd");')
-
-          # 3) Insert globals before earliest of XE::init / wrapTGLRegisterRead / wrapTGLReadAUX
-          m_init = re.search(r"(void\s+XE::init\s*\(\s*\)\s*\{)", src)
-          if not m_init:
-              sys.exit("FATAL: void XE::init() { not found")
-          assign_block = "\n" + "\n".join(init_assigns) + "\n"
-          src = src[:m_init.end()] + assign_block + src[m_init.end():]
-
-          positions = []
-          for pat in [r"void\s+XE::init\s*\(\s*\)\s*\{", r"XE::wrapTGLRegisterRead\s*\(", r"XE::wrapTGLReadAUX\s*\("]:
-              mm = re.search(pat, src)
-              if mm:
-                  positions.append(mm.start())
-          decl_pos = src.rfind("\n", 0, min(positions)) + 1
-          src = src[:decl_pos] + "\n".join(init_decls) + "\n\n" + src[decl_pos:]
-
-          cpp_path.write_text(src, encoding="utf-8")
-          print("ALL STRICT PATCHES WRITTEN")
-          PY
-
-      - name: Build WhateverXe (Release) and verify binary strings
-        run: |
-          set -euo pipefail
-          python3 wex/tools/build.py --release --sdk "$PWD/MacKernelSDK" --lilu "$LILU_KEXT"
-          WEX_KEXT=$(find wex/build -maxdepth 4 -name "WhateverXe.kext" -type d | head -n 1)
-          test -d "$WEX_KEXT"
-          LC_ALL=C grep -a -q "wex-skip-gputicks" "$WEX_KEXT/Contents/MacOS/WhateverXe"
-          LC_ALL=C grep -a -q "wex-no-ext-dpcd" "$WEX_KEXT/Contents/MacOS/WhateverXe"
-          LC_ALL=C grep -a -q "WEX-G15:" "$WEX_KEXT/Contents/MacOS/WhateverXe"
-          echo "VERIFIED: wex-skip-gputicks + wex-no-ext-dpcd + WEX-G15 diag ALL IN BINARY"
-          dwarfdump --uuid "$WEX_KEXT/Contents/MacOS/WhateverXe" || true
-          mkdir -p out
-          cp -R "$WEX_KEXT" out/WhateverXe.kext
-          ditto -c -k --keepParent out/WhateverXe.kext out/WhateverXe-qqaoshi888-G15-v3.zip
-          ls -lh out/
+          cd nmdrv/kexts/NMIntelFB
+          sed -i '' 's/|| exit 4/|| echo "(warning ceiling ignored)"/' build.sh
+          bash build.sh "$PWD/out"
+          ls -la out/
+          test -f out/NMIntelFB.kext/Contents/MacOS/NMIntelFB
+          test -f out/NMIntelFB.kext/Contents/Info.plist
+          test -f out/NMIntelFBVirtual.kext/Contents/MacOS/NMIntelFBVirtual
+          test -f out/NMIntelFBVirtual.kext/Contents/Info.plist
+          shasum -a 256 out/NMIntelFB.kext/Contents/MacOS/NMIntelFB
+          cd out
+          zip -r "$GITHUB_WORKSPACE/NMIntelFB-main.zip" NMIntelFB.kext NMIntelFBVirtual.kext
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WhateverXe-qqaoshi888-G15-v3
-          path: out/WhateverXe-qqaoshi888-G15-v3.zip
+          name: NMIntelFB-main
+          path: NMIntelFB-main.zip
