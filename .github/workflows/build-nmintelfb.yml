@@ -1,30 +1,4 @@
-      - name: Patch NMIntelFB (GGTT full-range scan + PTE logs)
-        run: |
-          python3 - <<'PY'
-          p = 'nm/kexts/NMIntelFB/intelfb.cpp'
-          s = open(p).read()
-          old = (
-              '    const int64_t firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, 65536, need, fwLo, fwHi);\n'
-              '    if (firstS < 0) HYFAIL("no run of %llu unused entries in the top 256 MiB of %llu entries", (unsigned long long)need, (unsigned long long)fGsmEntries);'
-          )
-          new = (
-              '    int64_t firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, 65536, need, fwLo, fwHi);\n'
-              '    if (firstS < 0) {\n'
-              '        IFBLOG("hybrid: top-256M miss (pte top-1=0x%llx top-16k=0x%llx mid=0x%llx post-fw=0x%llx)",\n'
-              '               (unsigned long long)ggttRead((void *)fGsm, top - 1),\n'
-              '               (unsigned long long)ggttRead((void *)fGsm, top > 16384 ? top - 16384 : 0),\n'
-              '               (unsigned long long)ggttRead((void *)fGsm, top / 2),\n'
-              '               (unsigned long long)ggttRead((void *)fGsm, fwHi + 16384 < top ? fwHi + 16384 : top - 1));\n'
-              '        const uint64_t fullScan = top > 16384 ? top - 16384 : 0;\n'
-              '        firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, fullScan, need, fwLo, fwHi);\n'
-              '    }\n'
-              '    if (firstS < 0) HYFAIL("no run of %llu unused entries in %llu entries", (unsigned long long)need, (unsigned long long)fGsmEntries);'
-          )
-          assert s.count(old) == 1, f'expected 1 match, got {s.count(old)}'
-          open(p, 'w').write(s.replace(old, new, 1))
-          print('GGTT patch applied cleanly')
-          PY
-name: Build NMIntelFB-h1
+    name: Build NMIntelFB-h1
 on:
   workflow_dispatch:
 
@@ -560,6 +534,33 @@ jobs:
           +    <key>com.apple.AppleGraphicsDeviceControl</key><string>1.0.0</string>
              </dict>
           PATCHEOF
+
+      - name: Patch NMIntelFB (GGTT full-range scan + PTE logs)
+        run: |
+          python3 - <<'PY'
+          p = 'nm/kexts/NMIntelFB/intelfb.cpp'
+          s = open(p).read()
+          old = (
+              '    const int64_t firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, 65536, need, fwLo, fwHi);\n'
+              '    if (firstS < 0) HYFAIL("no run of %llu unused entries in the top 256 MiB of %llu entries", (unsigned long long)need, (unsigned long long)fGsmEntries);'
+          )
+          new = (
+              '    int64_t firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, 65536, need, fwLo, fwHi);\n'
+              '    if (firstS < 0) {\n'
+              '        IFBLOG("hybrid: top-256M miss (pte top-1=0x%llx top-16k=0x%llx mid=0x%llx post-fw=0x%llx)",\n'
+              '               (unsigned long long)ggttRead((void *)fGsm, top - 1),\n'
+              '               (unsigned long long)ggttRead((void *)fGsm, top > 16384 ? top - 16384 : 0),\n'
+              '               (unsigned long long)ggttRead((void *)fGsm, top / 2),\n'
+              '               (unsigned long long)ggttRead((void *)fGsm, fwHi + 16384 < top ? fwHi + 16384 : top - 1));\n'
+              '        const uint64_t fullScan = top > 16384 ? top - 16384 : 0;\n'
+              '        firstS = nmh_find_free_run(ggttRead, (void *)fGsm, top, fullScan, need, fwLo, fwHi);\n'
+              '    }\n'
+              '    if (firstS < 0) HYFAIL("no run of %llu unused entries in %llu entries", (unsigned long long)need, (unsigned long long)fGsmEntries);'
+          )
+          assert s.count(old) == 1, f'expected 1 match, got {s.count(old)}'
+          open(p, 'w').write(s.replace(old, new, 1))
+          print('GGTT patch applied cleanly')
+          PY
 
       - name: Build NMIntelFB.kext
         run: |
