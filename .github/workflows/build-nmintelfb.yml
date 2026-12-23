@@ -1,4 +1,4 @@
-    name: Build NMIntelFB-h1
+name: Build NMIntelFB-h1
 on:
   workflow_dispatch:
 
