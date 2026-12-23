@@ -1,4 +1,4 @@
-name: Build WhateverXe qqaoshi888 G15 v2
+name: Build WhateverXe qqaoshi888 G15 v3
 
 on:
   push:
@@ -86,12 +86,9 @@ jobs:
           init_decls = []
           init_assigns = []
 
-          # 1) STRICT: wrapTGLRegisterRead (-wex-skip-gputicks + guarded DSS_CTL1/2 snapshot)
+          # 1) STRICT: wrapTGLRegisterRead (-wex-skip-gputicks + guarded FunctionCast DSS_CTL1/2 snapshot)
           m_read = re.search(r"((?:uint32_t|IOReturn|UInt32|unsigned(?:\s+int)?)\s+XE::wrapTGLRegisterRead\s*\(([^)]*)\)\s*\{)", src)
           if not m_read:
-              for ln, line in enumerate(src.splitlines(), 1):
-                  if "RegisterRead" in line or "0x2910" in line:
-                      print(f"  {ln}: {line}")
               sys.exit("FATAL: wrapTGLRegisterRead not found")
           r_params = [p.strip() for p in m_read.group(2).split(",")]
           if len(r_params) != 2:
@@ -114,17 +111,28 @@ jobs:
               init_assigns.append('\twexG15SkipGPUTicks = checkKernelArgument("-wex-skip-gputicks");')
               print(f"OK (STRICT): injected -wex-skip-gputicks ({reg_var})")
 
-          if re.search(r"orgTGLRegisterRead\s*\(\s*[^,]+,\s*[^,)]+\)", r_body):
+          m_fc = re.search(r"(FunctionCast\s*\(\s*wrapTGLRegisterRead\s*,\s*[^)]+\))", r_body)
+          if m_fc:
+              read_fn = m_fc.group(1)
+              guard_cb = "callbackXE != nullptr && " if "callbackXE" in read_fn else ""
+          elif re.search(r"\borgTGLRegisterRead\s*\(\s*[^,]+,\s*[^,)]+\)", r_body):
+              read_fn = "orgTGLRegisterRead"
+              guard_cb = ""
+          else:
+              read_fn = None
+              guard_cb = ""
+
+          if read_fn:
               r_inject += (
                   f"\n\tstatic uint32_t wexG15DssCount = 0;\n"
                   f"\tstatic uint32_t wexG15LastD1 = 0xFFFFFFFFU;\n"
                   f"\tstatic uint32_t wexG15LastD2 = 0xFFFFFFFFU;\n"
                   f"\tstatic bool wexG15InDss = false;\n"
-                  f"\tif (!wexG15InDss && wexG15DssCount < 16 && {acc_var} != nullptr && ({reg_var} == 0x60400U || {reg_var} == 0x70008U)) {{\n"
+                  f"\tif (!wexG15InDss && wexG15DssCount < 16 && {guard_cb}{acc_var} != nullptr && ({reg_var} == 0x60400U || {reg_var} == 0x70008U)) {{\n"
                   f"\t\twexG15InDss = true;\n"
-                  f"\t\tuint32_t wexD1 = orgTGLRegisterRead({acc_var}, 0x78000U);\n"
-                  f"\t\tuint32_t wexD2 = orgTGLRegisterRead({acc_var}, 0x78004U);\n"
-                  f"\t\tuint32_t wexPs = orgTGLRegisterRead({acc_var}, 0x7019CU);\n"
+                  f"\t\tuint32_t wexD1 = {read_fn}({acc_var}, 0x78000U);\n"
+                  f"\t\tuint32_t wexD2 = {read_fn}({acc_var}, 0x78004U);\n"
+                  f"\t\tuint32_t wexPs = {read_fn}({acc_var}, 0x7019CU);\n"
                   f"\t\twexG15InDss = false;\n"
                   f"\t\tif (wexD1 != wexG15LastD1 || wexD2 != wexG15LastD2 || wexG15DssCount < 4) {{\n"
                   f"\t\t\twexG15LastD1 = wexD1;\n"
@@ -135,19 +143,16 @@ jobs:
                   f"\t\t}}\n"
                   f"\t}}\n"
               )
-              print("OK: injected guarded DSS_CTL1/2 + PLANE_SURF diag in wrapTGLRegisterRead")
+              print(f"OK: injected guarded DSS_CTL1/2 + PLANE_SURF diag via {read_fn}")
           else:
-              print("WARN: orgTGLRegisterRead 2-arg call not found; skipping DSS diag")
+              print("WARN: no register read callable matched; skipping DSS diag")
 
           if r_inject:
               src = src[:m_read.end()] + r_inject + src[m_read.end():]
 
-          # 2) STRICT: wrapTGLReadAUX (-wex-no-ext-dpcd)
+          # 2) STRICT: wrapTGLReadAUX (-wex-no-ext-dpcd) right BEFORE tglDPCDRecord(..., true, r, caller)
           m_aux = re.search(r"((?:uint32_t|IOReturn|int|SInt32|UInt32|unsigned(?:\s+int)?)\s+XE::wrapTGLReadAUX\s*\(([^)]*)\)\s*\{)", src)
           if not m_aux:
-              for ln, line in enumerate(src.splitlines(), 1):
-                  if re.search(r"readAUX|ReadAUX", line):
-                      print(f"  {ln}: {line}")
               sys.exit("FATAL: wrapTGLReadAUX not found")
 
           aux_params = [p.strip() for p in m_aux.group(2).split(",")]
@@ -163,13 +168,10 @@ jobs:
               sys.exit(f"FATAL: bad wrapTGLReadAUX param names: {aux_params}")
 
           body = src[open_idx:close_idx + 1]
-          print("--- wrapTGLReadAUX source ---")
-          print("\n".join(body.splitlines()[:60]))
-          print("--- end ---")
 
           def mask_block(ret_expr):
               return (
-                  f"\n\tif (wexG15NoExtDPCD && {ret_expr} == 0 && {buf_var} != nullptr && {len_var} > 0 "
+                  f"\tif (wexG15NoExtDPCD && {ret_expr} == 0 && {buf_var} != nullptr && {len_var} > 0 "
                   f"&& {addr_var} <= 0x220FU && (static_cast<uint64_t>({addr_var}) + {len_var}) > 0x2200ULL) {{\n"
                   f"\t\tauto *wexBuf = static_cast<uint8_t *>({buf_var});\n"
                   f"\t\tuint8_t wexOld0 = wexBuf[0];\n"
@@ -187,36 +189,17 @@ jobs:
                   f"\t}}\n"
               )
 
-          m_assign = re.search(
-              r"(?:^|\n)[ \t]*(?:const[ \t]+)?(?:auto|uint32_t|IOReturn|int|SInt32|UInt32|unsigned(?:[ \t]+int)?)[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*[^;\n]*orgTGLReadAUX\s*\([^;]*\)\s*;",
+          m_rec = re.search(
+              r"([ \t]*tglDPCDRecord\s*\([^;]*,\s*true\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s*,[^;]*\)\s*;)",
               body,
           )
-          m_plain = re.search(
-              r"(?:^|\n)[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*[^;\n]*orgTGLReadAUX\s*\([^;]*\)\s*;",
-              body,
-          )
-          m_ret = re.search(
-              r"((?<!\w)return\s+(orgTGLReadAUX\s*\([^;]*\))\s*;)",
-              body,
-          )
-
-          if m_assign and m_assign.group(1) not in KEYWORDS:
-              ret_var = m_assign.group(1)
-              ins_pos = open_idx + m_assign.end()
+          if m_rec:
+              ret_var = m_rec.group(2)
+              ins_pos = open_idx + m_rec.start(1)
               src = src[:ins_pos] + mask_block(ret_var) + src[ins_pos:]
-              print(f"OK (STRICT): injected -wex-no-ext-dpcd after decl assign '{ret_var}'")
-          elif m_plain and m_plain.group(1) not in KEYWORDS:
-              ret_var = m_plain.group(1)
-              ins_pos = open_idx + m_plain.end()
-              src = src[:ins_pos] + mask_block(ret_var) + src[ins_pos:]
-              print(f"OK (STRICT): injected -wex-no-ext-dpcd after assign '{ret_var}'")
-          elif m_ret:
-              call_expr = m_ret.group(2)
-              repl = f"{{\n\t\tauto wexAuxRet = {call_expr};{mask_block('wexAuxRet')}\t\treturn wexAuxRet;\n\t}}"
-              src = src[:open_idx + m_ret.start(1)] + repl + src[open_idx + m_ret.end(1):]
-              print("OK (STRICT): injected -wex-no-ext-dpcd by wrapping return call (no lambda)")
+              print(f"OK (STRICT): injected -wex-no-ext-dpcd before tglDPCDRecord(..., true, {ret_var}, ...)")
           else:
-              sys.exit("FATAL: could not match orgTGLReadAUX call inside wrapTGLReadAUX")
+              sys.exit("FATAL: tglDPCDRecord(..., true, r, ...) not found inside wrapTGLReadAUX")
 
           init_decls.append("static bool wexG15NoExtDPCD = false;")
           init_assigns.append('\twexG15NoExtDPCD = checkKernelArgument("-wex-no-ext-dpcd");')
@@ -253,11 +236,11 @@ jobs:
           dwarfdump --uuid "$WEX_KEXT/Contents/MacOS/WhateverXe" || true
           mkdir -p out
           cp -R "$WEX_KEXT" out/WhateverXe.kext
-          ditto -c -k --keepParent out/WhateverXe.kext out/WhateverXe-qqaoshi888-G15-v2.zip
+          ditto -c -k --keepParent out/WhateverXe.kext out/WhateverXe-qqaoshi888-G15-v3.zip
           ls -lh out/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WhateverXe-qqaoshi888-G15-v2
-          path: out/WhateverXe-qqaoshi888-G15-v2.zip
+          name: WhateverXe-qqaoshi888-G15-v3
+          path: out/WhateverXe-qqaoshi888-G15-v3.zip
