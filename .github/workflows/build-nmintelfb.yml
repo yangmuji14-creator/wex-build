@@ -1,4 +1,4 @@
-name: Build NMIntelFB
+name: Build NMIntelFB-h1
 on:
   workflow_dispatch:
 
@@ -6,61 +6,563 @@ jobs:
   build:
     runs-on: macos-15-intel
     steps:
-      - name: Clone & patch NMIntelFB (0009+0010)
+      - name: Checkout NullMoth v3.4.1
+        uses: actions/checkout@v4
+        with:
+          repository: nullmoth/nvidia-macos-driver
+          ref: v3.4.1
+          path: nm
+
+      - name: Fetch OGKM 620.70.06 KAPI headers
         run: |
-          git clone --depth 1 https://github.com/nullmoth/nvidia-macos-driver.git nmdrv
-          cd nmdrv
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("kexts/NMIntelFB/intelfb.cpp")
-          s = p.read_text()
+          mkdir -p kapi
+          for f in nvidia-modeset/kapi/interface/nvkms-kapi.h common/sdk/nvidia/inc/nvtypes.h common/inc/nv_mig_types.h \
+                   nvidia/arch/nvalloc/unix/include/nv-gpu-info.h common/unix/common/inc/nv_dpy_id.h \
+                   common/unix/common/inc/nv_common_utils.h nvidia-modeset/interface/nvkms-api-types.h \
+                   nvidia-modeset/interface/nvkms-format.h common/sdk/nvidia/inc/cpuopsys.h common/sdk/nvidia/inc/nvlimits.h \
+                   common/sdk/nvidia/inc/nvmisc.h common/sdk/nvidia/inc/nvstatus.h common/sdk/nvidia/inc/nvstatuscodes.h; do
+            curl -fsSL -o "kapi/$(basename "$f")" "https://raw.githubusercontent.com/NVIDIA/open-gpu-kernel-modules/620.70.06/src/$f"
+          done
 
-          t1 = "    IOReturn enableController() override { return kIOReturnSuccess; }"
-          r1 = """    bool fOwnGroup = false;
-              IOReturn enableController() override { return kIOReturnSuccess; }
-              IOReturn open() override {
-                  if (fOwnGroup) {
-                      setProperty("IOFBDependentIndex", 0ull, 32);
-                      IFBLOG("hybrid: open() switched IOFBDependentIndex -> 0 (intelfb-0009)");
-                  }
-                  return IOFramebuffer::open();
-              }"""
-          assert s.count(t1) == 1, f"t1 count={s.count(t1)}"
-          s = s.replace(t1, r1, 1)
-
-          t2 = """    setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
-              setProperty("IOFBDependentIndex", 4ull, 32);
-              resumeCapture();"""
-          r2 = """    {
-                  int idxArg = 0;
-                  const bool hasIdx = PE_parse_boot_argn("nmhidx", &idxArg, sizeof idxArg);
-                  const unsigned long long depIdx = (hasIdx && idxArg == 4) ? 4ull : 0ull;
-                  fOwnGroup = true;
-                  setProperty("IOFBDependentID", 0x4E4D494E00000001ull, 64);
-                  setProperty("IOFBDependentIndex", depIdx, 32);
-                  IFBLOG("hybrid: own group NMIN, publish IOFBDependentIndex=%llu", depIdx);
-              }
-              resumeCapture();"""
-          assert s.count(t2) == 1, f"t2 count={s.count(t2)}"
-          s = s.replace(t2, r2, 1)
-
-          p.write_text(s)
-          print("PATCHED NMIntelFB (0009+0010) OK")
-          PY
-
-      - name: Build NMIntelFB (real + virtual)
+      - name: Patch NMIntelFB (0009-0016 adapted to v3.4.1)
         run: |
-          cd nmdrv/kexts/NMIntelFB
-          sed -i '' 's/|| exit 4/|| echo "(warning ceiling ignored)"/' build.sh
-          bash build.sh "$PWD/out"
-          test -f out/NMIntelFB.kext/Contents/MacOS/NMIntelFB
-          test -f out/NMIntelFB.kext/Contents/Info.plist
-          shasum -a 256 out/NMIntelFB.kext/Contents/MacOS/NMIntelFB
-          cd out
-          zip -r "$GITHUB_WORKSPACE/NMIntelFB-h0.zip" NMIntelFB.kext NMIntelFBVirtual.kext
+          patch -p1 -d nm/kexts/NMIntelFB <<'PATCHEOF'
+          --- a/intelfb.cpp
+          +++ b/intelfb.cpp
+          @@ -22,2 +22,9 @@
+           #include "nvrm_vram_abi.h"
+          +#include "nvrm_gpuva_abi.h"
+          +extern "C" {
+          +#include "nvkms-kapi.h"
+          +}
+          +#include "AppleGraphicsDeviceControl_re.h"
+          +#include "nvrm-agdc-k5.h"
+          +#include <kern/thread.h>
+           #include "nm_hybrid.h"
+          @@ -236,2 +243,16 @@
+               int fHyLevel = 0;
+          +    bool fOwnGroup = false;
+          +    struct NvKmsKapiFunctionsTable *fKms = nullptr;
+          +    struct NvKmsKapiDevice *fDev = nullptr;
+          +    NvU64 (*fPhysForVa)(const void *) = nullptr;
+          +    uint64_t fVramBudget = 0, fVramBytes = 0, fVramCookie = 0;
+          +    unsigned fVramLogged = 0;
+          +    IOLock *fVramLock = nullptr;
+          +    IOLock *fScanLock = nullptr;
+          +    NVRMVramRequest fScanRes = {};
+          +    bool fScanTried = false;
+          +    void kapiInit(IOService *provider);
+          +    void kapiFree();
+          +    IOReturn vramGrant(NVRMVramRequest *r);
+          +    IOReturn vramRelease(NVRMVramRequest *r);
+               bool fHyReady = false, fHyBad = false;
+          @@ -308,2 +329,9 @@
+               IOReturn enableController() override { return kIOReturnSuccess; }
+          +    IOReturn open() override {
+          +        if (fOwnGroup) {
+          +            setProperty("IOFBDependentIndex", 0ull, 32);
+          +            IFBLOG("hybrid: open() switched IOFBDependentIndex -> 0 (intelfb-0009)");
+          +        }
+          +        return IOFramebuffer::open();
+          +    }
+               bool isConsoleDevice() override { return true; }
+          @@ -432,1 +460,26 @@
+          +static IOPCIDevice *gIfbPCI = nullptr;
+          +static IOService *gIfbNubFB = nullptr;
+          +static uint32_t gIfbK5[NVK5_TIMING_WORDS];
+          +static void ifb_agdc_register(bool on);
+          +static bool ifb_pci_ok(IOPCIDevice *pci, uint8_t *ver, int *hyLevel);
+          +
+          +static bool ifb_pci_ok(IOPCIDevice *pci, uint8_t *ver, int *hyLevel)
+          +{
+          +    if (version_major != 24 && version_major != 25) return false;
+          +    if (PE_parse_boot_argn("-nmintelfboff", nullptr, 0)) { IFBLOG("off by boot-arg"); return false; }
+          +    int lv = 0; const int present = PE_parse_boot_argn("nmhybrid", &lv, sizeof lv);
+          +    int hl = nmh_level_parse(present, lv);
+          +    if (!hl) return false;
+          +    ifbStep(NMH_STEP_PROBE);
+          +    const int why = ifbStandDownWhy();
+          +    if (why) { ifbStep(NMH_STEP_STOOD_DOWN); IFBLOG("hybrid: standing down, the firmware framebuffer keeps the panel: %s", nmh_stay_name(why)); return false; }
+          +    uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
+          +    uint8_t v = displayVersion(dev);
+          +    if (!v) return false;
+          +    *ver = v;
+          +    if (hyLevel) *hyLevel = hl;
+          +    IFBLOG("8086:%04x display version %u", dev, v);
+          +    return true;
+          +}
+          +
+           IOService *NMIntelFB::probe(IOService *provider, SInt32 *score)
+          @@ -440,19 +493,14 @@
+           #endif
+          +    if (provider->getProperty("nm-intel-panel") && gIfbPCI) {
+          +        if (version_major != 24 && version_major != 25) return nullptr;
+          +        int lv = 0; const int present = PE_parse_boot_argn("nmhybrid", &lv, sizeof lv);
+          +        fHyLevel = nmh_level_parse(present, lv);
+          +        if (!fHyLevel) return nullptr;
+          +        fVer = displayVersion(gIfbPCI->configRead16(kIOPCIConfigDeviceID));
+          +        IFBLOG("hybrid-h1: matching nm-intel-panel nub (ver %u, level %d)", fVer, fHyLevel);
+          +        return fVer ? IOFramebuffer::probe(provider, score) : nullptr;
+          +    }
+               IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+               if (!pci) return nullptr;
+          -    if (PE_parse_boot_argn("-nmintelfboff", nullptr, 0)) { IFBLOG("off by boot-arg"); return nullptr; }
+          -    // One switch, default off: this framebuffer takes a laptop's panel from the firmware only when nmhybrid is 1 or 2
+          -    { int lv = 0; const int present = PE_parse_boot_argn("nmhybrid", &lv, sizeof lv);
+          -      fHyLevel = nmh_level_parse(present, lv);
+          -      if (!fHyLevel) return nullptr; }
+          -    ifbStep(NMH_STEP_PROBE);
+          -    // The NVIDIA driver is off (removed from the boot picker, or the boot guard tripped): nothing will composite for this
+          -    // panel, so the firmware framebuffer keeps it.
+          -    { const int why = ifbStandDownWhy();
+          -      if (why) { ifbStep(NMH_STEP_STOOD_DOWN); IFBLOG("hybrid: standing down, the firmware framebuffer keeps the panel: %s", nmh_stay_name(why)); return nullptr; } }
+          -    uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
+          -    fVer = displayVersion(dev);
+          -    if (!fVer) return nullptr;   // an Intel GPU this driver does not know (older ones have Apple's own driver)
+          -    IFBLOG("8086:%04x display version %u", dev, fVer);
+          -    return IOFramebuffer::probe(provider, score);
+          +    return ifb_pci_ok(pci, &fVer, &fHyLevel) ? IOFramebuffer::probe(provider, score) : nullptr;
+           }
+          @@ -531,2 +579,3 @@
+               fPCI = OSDynamicCast(IOPCIDevice, provider);
+          +    if (!fPCI && provider->getProperty("nm-intel-panel") && gIfbPCI) { fPCI = gIfbPCI; gIfbNubFB = this; }
+               if (!fPCI) return false;
+          @@ -569,4 +618,9 @@
+               }
+          -    setProperty("IOFBDependentID", 0x4E56524D00000001ull, 64);
+          -    setProperty("IOFBDependentIndex", 4ull, 32);
+          +    uint64_t hIdx = 0;
+          +    { int hi = 0; if (PE_parse_boot_argn("nmhidx", &hi, sizeof hi) && hi == 4) hIdx = 4; }
+          +    fOwnGroup = true;
+          +    setProperty("IOFBDependentID", 0x4E4D494E00000001ull, 64);
+          +    setProperty("IOFBDependentIndex", hIdx, 32);
+          +    IFBLOG("hybrid-h1: own group NMIN, IOFBDependentIndex=%llu (intelfb-0010)", (unsigned long long)hIdx);
+          +    if (gIfbNubFB == this && hIdx == 0) kapiInit(provider);
+               resumeCapture();
+          @@ -594,2 +648,13 @@
+               registerPowerDriver(this, kPowerStates, 2);
+          +    if (gIfbNubFB == this) {
+          +        const uint32_t k5[NVK5_TIMING_WORDS] = { NVK5_TIMING_TAG, (uint32_t)fPclk, fWidth, fHSS, fHSE, fHT, fHeight, fVSS, fVSE, fVT,
+          +                                                 (uint32_t)(((uint64_t)fRefresh16 * 1000) >> 16), 1, 1 };
+          +        memcpy(gIfbK5, k5, sizeof k5);
+          +        if (OSData *d = OSData::withBytes(k5, sizeof k5)) { setProperty("NVRMTiming", d); d->release(); }
+          +        int bad = nvk5_timing_bad(gIfbK5, sizeof gIfbK5);
+          +        IFBLOG("hybrid-h1: K5 timing pclk %u %ux%u h %u-%u/%u v %u-%u/%u %u mHz%s",
+          +               k5[1], fWidth, fHeight, fHSS, fHSE, fHT, fVSS, fVSE, fVT, k5[10],
+          +               bad ? " - REJECTED by nvk5_timing_bad" : " (OK)");
+          +        ifb_agdc_register(true);
+          +    }
+               IFBLOG("built-in panel published (%ux%u)", fWidth, fHeight);
+          @@ -621,2 +686,4 @@
+               fPwmPeriod = 0;
+          +    if (gIfbNubFB == this) { ifb_agdc_register(false); gIfbNubFB = nullptr; }
+          +    kapiFree();
+               OSSafeReleaseNULL(fSurfMap); OSSafeReleaseNULL(fMMIO); fRegs = nullptr;
+          @@ -1304,3 +1371,26 @@
+                   r->kva = (void *)fSurfMap->getVirtualAddress();
+          -        r->phys = 0; r->actualSize = 0;
+          +        r->phys = 0; r->actualSize = 0; r->handle = nullptr; r->allocationCookie = 0;
+          +        if (fDev && fScanLock && !PE_parse_boot_argn("nmhscanres0", nullptr, 0)) {
+          +            IOLockLock(fScanLock);
+          +            if (!fScanRes.phys && !fScanTried) {
+          +                fScanTried = true;
+          +                NVRMVramRequest q = {};
+          +                q.version = NVRM_VRAM_ABI_VERSION;
+          +                q.size = (unsigned long long)fRowBytes * fHeight;
+          +                if (vramGrant(&q) == kIOReturnSuccess) {
+          +                    fScanRes = q;
+          +                    IFBLOG("hybrid-h1: scanout resource VRAM phys 0x%llx (%llu bytes) [intelfb-0016]",
+          +                           (unsigned long long)q.phys, (unsigned long long)q.actualSize);
+          +                } else {
+          +                    IFBLOG("hybrid-h1: scanout resource alloc failed (keeping phys 0)");
+          +                }
+          +            }
+          +            if (fScanRes.phys) {
+          +                r->phys = fScanRes.phys;
+          +                r->actualSize = fScanRes.actualSize;
+          +                r->handle = fScanRes.handle;
+          +                r->allocationCookie = fScanRes.allocationCookie;
+          +            }
+          +            IOLockUnlock(fScanLock);
+          +        }
+                   r->width = fWidth; r->height = fHeight; r->pitch = fRowBytes;
+          @@ -1308,3 +1398,319 @@
+               }
+          +    if (fn && fn->isEqualTo(NVRM_GPUVA_FN_HANDLES)) {
+          +        NVRMRmHandles *h = (NVRMRmHandles *)p1;
+          +        if (!h || h->version != NVRM_GPUVA_ABI_VERSION) return kIOReturnBadArgument;
+          +        if (!fDev) return kIOReturnNotReady;
+          +        static bool once = false;
+          +        if (!once) { once = true; IFBLOG("hybrid-h1: nvRmHandles -> kapiDevice %p [intelfb-0011]", fDev); }
+          +        h->kapiDevice = fDev; h->hClient = 0; h->hDevice = 0; h->hSubDevice = 0;
+          +        return kIOReturnSuccess;
+          +    }
+          +    const bool alloc = fn && fn->isEqualTo(NVRM_VRAM_FN_ALLOC);
+          +    const bool release = fn && fn->isEqualTo(NVRM_VRAM_FN_FREE);
+          +    if (alloc || release) {
+          +        NVRMVramRequest *r = (NVRMVramRequest *)p1;
+          +        if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
+          +        return alloc ? vramGrant(r) : vramRelease(r);
+          +    }
+               return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+           }
+          +
+          +// intelfb-0011 (adapted for NullMoth v3.4.1 nvDisplayPointers + BAR1 scan from intelfb-0012)
+          +struct IfbVram { struct NvKmsKapiMemory *m; void *k; uint64_t n, cookie; };
+          +static IfbVram gIfbVram[2048];
+          +static void ifb_kapi_event(const struct NvKmsKapiEvent *) {}
+          +
+          +void NMIntelFB::kapiInit(IOService *provider)
+          +{
+          +    if (PE_parse_boot_argn("nmhkapi0", nullptr, 0)) { IFBLOG("kapi: disabled by nmhkapi0"); return; }
+          +    if (!fVramLock) fVramLock = IOLockAlloc();
+          +    if (!fScanLock) fScanLock = IOLockAlloc();
+          +    if (!provider || !fVramLock || !fScanLock) return;
+          +    struct NVRMDisplayPointers dp = {};
+          +    dp.version = NVRM_DISPLAY_PTRS_ABI_VERSION;
+          +    if (const OSSymbol *sym = OSSymbol::withCString(NVRM_DISPLAY_PTRS_FN)) {
+          +        provider->callPlatformFunction(sym, false, &dp, nullptr, nullptr, nullptr);
+          +        sym->release();
+          +    }
+          +    OSNumber *g = OSDynamicCast(OSNumber, provider->getProperty("gpu-id"));
+          +    fKms = (struct NvKmsKapiFunctionsTable *)dp.kapi;
+          +    fPhysForVa = (NvU64 (*)(const void *))dp.physForVa;
+          +    uint64_t bar = 0;
+          +    IOService *rm = provider->getProvider();
+          +    if (IOPCIDevice *pci = rm ? OSDynamicCast(IOPCIDevice, rm->getProvider()) : nullptr) {
+          +        for (IOItemCount i = 0; i < pci->getDeviceMemoryCount() && !bar; i++) {
+          +            if (IODeviceMemory *d = pci->getDeviceMemoryWithIndex(i)) {
+          +                if (d->getLength() >= (256ull << 20)) bar = d->getLength();
+          +            }
+          +        }
+          +    }
+          +    fVramBudget = bar >= (4ull << 30) ? bar / 2 : bar / 4 * 3;
+          +    if (!fKms || !g || !fPhysForVa || !fKms->allocateDevice || !fVramBudget) {
+          +        IFBLOG("kapi: missing kapi=%p gpu=%p physForVa=%p bar=%llu MB", fKms, g, fPhysForVa, (unsigned long long)(bar >> 20));
+          +        return;
+          +    }
+          +    struct NvKmsKapiAllocateDeviceParams ap = {};
+          +    ap.gpuId = g->unsigned32BitValue();
+          +    ap.privateData = this;
+          +    ap.eventCallback = ifb_kapi_event;
+          +    fDev = fKms->allocateDevice(&ap);
+          +    IFBLOG("hybrid-h1: kapi allocateDevice(gpu 0x%x) -> %p, VRAM budget %llu MB of BAR1 %llu MB",
+          +           ap.gpuId, fDev, (unsigned long long)(fVramBudget >> 20), (unsigned long long)(bar >> 20));
+          +}
+          +
+          +void NMIntelFB::kapiFree()
+          +{
+          +    if (!fKms || !fDev || !fVramLock) return;
+          +    IOLockLock(fVramLock);
+          +    for (IfbVram &e : gIfbVram) {
+          +        if (!e.m) continue;
+          +        fKms->unmapMemory(fDev, e.m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, e.k);
+          +        fKms->freeMemory(fDev, e.m);
+          +        e = {};
+          +    }
+          +    fKms->freeDevice(fDev);
+          +    fDev = nullptr;
+          +    fVramBytes = 0;
+          +    fScanRes = {};
+          +    fScanTried = false;
+          +    IOLockUnlock(fVramLock);
+          +}
+          +
+          +IOReturn NMIntelFB::vramGrant(NVRMVramRequest *r)
+          +{
+          +    r->phys = 0; r->kva = nullptr; r->handle = nullptr; r->actualSize = 0; r->mappedTotal = 0;
+          +    if (!fKms || !fDev || !fVramLock) return kIOReturnNotReady;
+          +    const NvU64 want = (r->size + 0xFFFFull) & ~0xFFFFull;
+          +    if (!want) return kIOReturnBadArgument;
+          +    IOLockLock(fVramLock);
+          +    IfbVram *slot = nullptr;
+          +    for (IfbVram &e : gIfbVram) if (!e.m) { slot = &e; break; }
+          +    if (!slot || fVramBytes + want > fVramBudget) {
+          +        IOLockUnlock(fVramLock);
+          +        IFBLOG("nvAllocVram(%llu): refused (%s, %llu of %llu bytes)",
+          +               (unsigned long long)want, slot ? "budget" : "table full",
+          +               (unsigned long long)fVramBytes, (unsigned long long)fVramBudget);
+          +        return kIOReturnNoMemory;
+          +    }
+          +    struct NvKmsKapiAllocateMemoryParams mp = {};
+          +    NvU8 compressible = 0;
+          +    mp.layout = NvKmsSurfaceMemoryLayoutPitch;
+          +    mp.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+          +    mp.size = want;
+          +    mp.useVideoMemory = NV_TRUE;
+          +    mp.compressible = &compressible;
+          +    struct NvKmsKapiMemory *m = fKms->allocateMemory(fDev, &mp);
+          +    void *k = nullptr;
+          +    NvU64 p = 0;
+          +    if (m && fKms->mapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &k) && k) p = fPhysForVa(k);
+          +    bool live = false;
+          +    if (p) {
+          +        bzero(k, (size_t)want);
+          +        volatile NvU64 *q = (volatile NvU64 *)k;
+          +        q[0] = 0x5A5AA5A5C0FFEE01ull;
+          +        live = (q[0] == 0x5A5AA5A5C0FFEE01ull);
+          +        q[0] = 0;
+          +    }
+          +    if (!live) {
+          +        if (k) fKms->unmapMemory(fDev, m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, k);
+          +        if (m) fKms->freeMemory(fDev, m);
+          +        IOLockUnlock(fVramLock);
+          +        IFBLOG("nvAllocVram(%llu): %s", (unsigned long long)want,
+          +               !m ? "allocateMemory failed" : !k ? "mapMemory failed" : !p ? "no physical address" : "mapping not live");
+          +        return kIOReturnNoMemory;
+          +    }
+          +    *slot = { m, k, want, ++fVramCookie };
+          +    fVramBytes += want;
+          +    r->handle = m; r->kva = k; r->phys = p; r->actualSize = want; r->mappedTotal = fVramBytes;
+          +    r->allocationCookie = slot->cookie;
+          +    IOLockUnlock(fVramLock);
+          +    if (fVramLogged < 16) {
+          +        fVramLogged++;
+          +        IFBLOG("nvAllocVram: %llu bytes VRAM, phys 0x%llx (%llu MB in use)",
+          +               (unsigned long long)want, (unsigned long long)p, (unsigned long long)(fVramBytes >> 20));
+          +    }
+          +    return kIOReturnSuccess;
+          +}
+          +
+          +IOReturn NMIntelFB::vramRelease(NVRMVramRequest *r)
+          +{
+          +    if (!fKms || !fDev || !fVramLock || !r->handle) return kIOReturnBadArgument;
+          +    IOLockLock(fVramLock);
+          +    for (IfbVram &e : gIfbVram) {
+          +        if (e.m != r->handle || e.cookie != r->allocationCookie) continue;
+          +        fKms->unmapMemory(fDev, e.m, NVKMS_KAPI_MAPPING_TYPE_KERNEL, e.k);
+          +        fKms->freeMemory(fDev, e.m);
+          +        fVramBytes -= e.n;
+          +        e = {};
+          +        IOLockUnlock(fVramLock);
+          +        r->handle = nullptr; r->kva = nullptr; r->phys = 0; r->actualSize = 0; r->allocationCookie = 0;
+          +        return kIOReturnSuccess;
+          +    }
+          +    IOLockUnlock(fVramLock);
+          +    return kIOReturnBadArgument;
+          +}
+          +
+          +// intelfb-0013: hold Intel IGPU IOFramebuffer slot and publish nm-intel-panel NVRMDisplay nub under NVRM
+          +class NMIntelFBClaim : public IOService {
+          +    OSDeclareDefaultStructors(NMIntelFBClaim)
+          +public:
+          +    IOService *probe(IOService *provider, SInt32 *score) override;
+          +    bool start(IOService *provider) override;
+          +    static void publishThread(void *, wait_result_t);
+          +};
+          +OSDefineMetaClassAndStructors(NMIntelFBClaim, IOService)
+          +
+          +IOService *NMIntelFBClaim::probe(IOService *provider, SInt32 *score)
+          +{
+          +    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+          +    uint8_t ver = 0;
+          +    if (!pci || PE_parse_boot_argn("nmhnvparent0", nullptr, 0) || !ifb_pci_ok(pci, &ver, nullptr)) return nullptr;
+          +    return IOService::probe(provider, score);
+          +}
+          +
+          +bool NMIntelFBClaim::start(IOService *provider)
+          +{
+          +    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+          +    if (!pci || !IOService::start(provider)) return false;
+          +    pci->retain(); gIfbPCI = pci;
+          +    IFBLOG("hybrid-h1: claim active on IGPU, waiting for NVRMDisplay 0 [intelfb-0013]");
+          +    thread_t t = nullptr;
+          +    if (kernel_thread_start(publishThread, nullptr, &t) != KERN_SUCCESS) {
+          +        IFBLOG("hybrid-h1: claim publishThread failed");
+          +        return true;
+          +    }
+          +    thread_deallocate(t);
+          +    return true;
+          +}
+          +
+          +void NMIntelFBClaim::publishThread(void *, wait_result_t)
+          +{
+          +    IOService *nub0 = nullptr, *nvrm = nullptr;
+          +    for (int i = 0; i < 120 && !nub0; i++) {
+          +        if (OSDictionary *m = IOService::serviceMatching("NVRMDisplay")) {
+          +            if (OSIterator *it = IOService::getMatchingServices(m)) {
+          +                while (OSObject *o = it->getNextObject()) {
+          +                    IOService *n = OSDynamicCast(IOService, o);
+          +                    OSNumber *fi = n ? OSDynamicCast(OSNumber, n->getProperty("fb-index")) : nullptr;
+          +                    if (fi && fi->unsigned32BitValue() == 0) { nub0 = n; nub0->retain(); break; }
+          +                }
+          +                it->release();
+          +            }
+          +            m->release();
+          +        }
+          +        if (!nub0) IOSleep(1000);
+          +    }
+          +    if (nub0) { nvrm = nub0->getProvider(); if (nvrm) nvrm->retain(); }
+          +    IOService *nub = (nub0 && nvrm) ? OSDynamicCast(IOService, OSMetaClass::allocClassWithName("NVRMDisplay")) : nullptr;
+          +    bool ok = nub && nub->init();
+          +    if (ok) {
+          +        if (OSObject *v = nub0->getProperty("gpu-id")) nub->setProperty("gpu-id", v);
+          +        nub->setProperty("fb-index", 4ull, 32);
+          +        nub->setProperty("nm-intel-panel", kOSBooleanTrue);
+          +        ok = nub->attach(nvrm);
+          +        if (ok) nub->registerService();
+          +    }
+          +    IFBLOG("hybrid-h1: Intel-panel NVRMDisplay nub %s",
+          +           ok ? "published under NVRM" : nub0 ? "could not be published" : "not published: no NVRMDisplay 0 after 120 s");
+          +    OSSafeReleaseNULL(nub); OSSafeReleaseNULL(nub0); OSSafeReleaseNULL(nvrm);
+          +    thread_terminate(current_thread());
+          +}
+          +
+          +// intelfb-0014 + intelfb-0015: AGDC advertising the Intel panel on the NVIDIA GPU + K5 link/plane-scaler
+          +#pragma pack(push, 1)
+          +struct IfbAgdcVendorInfo { uint32_t version; char vendor[0x20]; uint32_t vendorID, vendorClass; };
+          +struct IfbAgdcGPUCapability {
+          +    uint64_t portMask, portFeatureA, portFeatureB, portFeatureC;
+          +    uint32_t countA, countB, countC, countD, maxFramebuffers;
+          +    IOService *pciDevice;
+          +    IOService *framebuffer[20];
+          +};
+          +#pragma pack(pop)
+          +static_assert(sizeof(IfbAgdcVendorInfo) == 0x2c, "AGDCVendorInfo_t is 0x2c");
+          +static_assert(sizeof(IfbAgdcGPUCapability) == 0xdc, "AGDCGPUCapability_t is 0xdc");
+          +
+          +class NMIntelFBAGDC : public AppleGraphicsDeviceControl {
+          +    OSDeclareDefaultStructors(NMIntelFBAGDC)
+          +public:
+          +    IOService *fPci = nullptr, *fFB = nullptr;
+          +    using AppleGraphicsDeviceControl::vendor_doDeviceAttribute;
+          +    IOReturn vendor_doDeviceAttribute(unsigned int cmd, unsigned long *in, unsigned long inSize, unsigned long *out,
+          +                                      unsigned long *outSize, IOExternalMethodArguments *args) override;
+          +};
+          +OSDefineMetaClassAndStructors(NMIntelFBAGDC, AppleGraphicsDeviceControl)
+          +
+          +static int gIfbAgdcState = 0;
+          +static unsigned gIfbAgdcLogged = 0;
+          +static bool gIfbAgdcSysctlReg = false;
+          +
+          +IOReturn NMIntelFBAGDC::vendor_doDeviceAttribute(unsigned int cmd, unsigned long *in, unsigned long inSize,
+          +                                                 unsigned long *out, unsigned long *outSize, IOExternalMethodArguments *)
+          +{
+          +    if (cmd == 1) {
+          +        if (!out || !outSize || *outSize != sizeof(IfbAgdcVendorInfo)) return kIOReturnBadArgument;
+          +        IfbAgdcVendorInfo *v = (IfbAgdcVendorInfo *)out; bzero(v, sizeof *v);
+          +        v->version = 0x30000; strlcpy(v->vendor, "NVIDIA", sizeof v->vendor); v->vendorID = 0x10de; v->vendorClass = 2;
+          +        return kIOReturnSuccess;
+          +    }
+          +    if (cmd == 0x980) {
+          +        if (!out || !outSize || *outSize != sizeof(IfbAgdcGPUCapability)) return kIOReturnBadArgument;
+          +        IfbAgdcGPUCapability *c = (IfbAgdcGPUCapability *)out; bzero(c, sizeof *c);
+          +        c->portMask = 1ull << 1;
+          +        c->countA = c->countB = c->countC = c->countD = 1;
+          +        c->maxFramebuffers = 1; c->pciDevice = fPci; c->framebuffer[0] = fFB;
+          +        static bool once = false;
+          +        if (!once) { once = true; IFBLOG("hybrid-h1: AGDC 0x980 -> pci %s fb %s [intelfb-0014]", fPci ? fPci->getName() : "?", fFB ? fFB->getName() : "?"); }
+          +        return kIOReturnSuccess;
+          +    }
+          +    if (cmd == NVK5_CMD_LINKCONFIG || cmd == NVK5_CMD_FBCAPEX) {
+          +        int why = 0;
+          +        int r = nvk5_answer(cmd, in, inSize, out, outSize ? *outSize : 0, gIfbK5, sizeof gIfbK5, &why);
+          +        if (r == NVK5_R_LINK) { static bool o1 = false; if (!o1) { o1 = true; IFBLOG("hybrid-h1: AGDC K5 link answered [intelfb-0015]"); } return kIOReturnSuccess; }
+          +        if (r == NVK5_R_CAPS) { static bool o2 = false; if (!o2) { o2 = true; IFBLOG("hybrid-h1: AGDC K5 caps answered [intelfb-0015]"); } return kIOReturnSuccess; }
+          +        if (r != NVK5_R_UNSUPPORTED) {
+          +            if (gIfbAgdcLogged < 20) { gIfbAgdcLogged++; IFBLOG("AGDC K5: command %#x not answered (why %#x)", cmd, why); }
+          +            return r == NVK5_R_BADARG ? kIOReturnBadArgument : kIOReturnNotFound;
+          +        }
+          +    }
+          +    if (gIfbAgdcLogged < 20) { gIfbAgdcLogged++; IFBLOG("AGDC: command %#x (in %lu bytes) -> Unsupported", cmd, inSize); }
+          +    return kIOReturnUnsupported;
+          +}
+          +
+          +static void ifb_agdc_up(void *, wait_result_t)
+          +{
+          +    IOService *fb = gIfbNubFB, *pci = fb ? fb->getProvider() : nullptr;
+          +    for (int hops = 0; pci && !OSDynamicCast(IOPCIDevice, pci) && hops < 8; hops++) pci = pci->getProvider();
+          +    NMIntelFBAGDC *d = (fb && OSDynamicCast(IOPCIDevice, pci)) ? OSTypeAlloc(NMIntelFBAGDC) : nullptr;
+          +    int st = !d ? -1 : !d->init(nullptr) ? -2 : 0;
+          +    if (!st) {
+          +        d->fPci = pci; d->fFB = fb;
+          +        if (!d->attach(pci)) st = -3;
+          +        else if (!d->start(pci)) { d->detach(pci); st = -4; }
+          +        else st = 1;
+          +    }
+          +    if (st != 1) OSSafeReleaseNULL(d);
+          +    gIfbAgdcState = st;
+          +    IFBLOG("hybrid-h1: AGDC %s (state %d) on %s", st == 1 ? "UP" : "not started", st, pci ? pci->getName() : "no NVIDIA PCI device");
+          +    thread_terminate(current_thread());
+          +}
+          +
+          +static int ifb_agdc_sysctl SYSCTL_HANDLER_ARGS
+          +{
+          +    int v = gIfbAgdcState, err = sysctl_handle_int(oidp, &v, 0, req);
+          +    if (err || !req->newptr) return err;
+          +    if (v != 1) return EINVAL;
+          +    if (gIfbAgdcState == 1 || gIfbAgdcState == 2) return 0;
+          +    if (!gIfbNubFB) return ENXIO;
+          +    gIfbAgdcState = 2;
+          +    thread_t t = nullptr;
+          +    if (kernel_thread_start(ifb_agdc_up, nullptr, &t) != KERN_SUCCESS) { gIfbAgdcState = -5; return ENOMEM; }
+          +    thread_deallocate(t);
+          +    return 0;
+          +}
+          +SYSCTL_PROC(_debug, OID_AUTO, nmintelfb_agdc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN, nullptr, 0,
+          +            ifb_agdc_sysctl, "I", "1 = list the Intel panel in an AppleGraphicsDeviceControl on the NVIDIA GPU");
+          +static void ifb_agdc_register(bool on)
+          +{
+          +    if (on && !gIfbAgdcSysctlReg) { gIfbAgdcSysctlReg = true; sysctl_register_oid(&sysctl__debug_nmintelfb_agdc); }
+          +    else if (!on && gIfbAgdcSysctlReg) { gIfbAgdcSysctlReg = false; sysctl_unregister_oid(&sysctl__debug_nmintelfb_agdc); }
+          +}
+          PATCHEOF
+          patch -p1 -d nm/kexts/NMIntelFB <<'PATCHEOF'
+          --- a/Info.plist
+          +++ b/Info.plist
+          @@ -11,2 +11,18 @@
+             <key>IOKitPersonalities</key><dict>
+          +    <key>NMIntelFBClaim</key><dict>
+          +      <key>CFBundleIdentifier</key><string>com.nullmoth.NMIntelFB</string>
+          +      <key>IOClass</key><string>NMIntelFBClaim</string>
+          +      <key>IOProviderClass</key><string>IOPCIDevice</string>
+          +      <key>IOPCIMatch</key><string>0x00008086&amp;0x0000ffff</string>
+          +      <key>IOPCIClassMatch</key><string>0x03000000&amp;0xff000000</string>
+          +      <key>IOProbeScore</key><integer>61000</integer>
+          +      <key>IOMatchCategory</key><string>IOFramebuffer</string>
+          +    </dict>
+          +    <key>NMIntelFBPanel</key><dict>
+          +      <key>CFBundleIdentifier</key><string>com.nullmoth.NMIntelFB</string>
+          +      <key>IOClass</key><string>NMIntelFB</string>
+          +      <key>IOProviderClass</key><string>NVRMDisplay</string>
+          +      <key>IOPropertyMatch</key><dict><key>nm-intel-panel</key><true/></dict>
+          +      <key>IOProbeScore</key><integer>60000</integer>
+          +    </dict>
+               <key>NMIntelFB</key><dict>
+          @@ -30,2 +46,3 @@
+               <key>com.apple.iokit.IOGraphicsFamily</key><string>1.0.0</string>
+          +    <key>com.apple.AppleGraphicsDeviceControl</key><string>1.0.0</string>
+             </dict>
+          PATCHEOF
 
-      - name: Upload artifact
+      - name: Build NMIntelFB.kext
+        run: |
+          SRC="$PWD/nm/kexts/NMIntelFB"
+          KAPI="$PWD/kapi"
+          OUT="$PWD/out"
+          mkdir -p "$OUT/NMIntelFB.kext/Contents/MacOS"
+          SDK=$(xcrun --show-sdk-path)
+          KHDR="$SDK/System/Library/Frameworks/Kernel.framework/Headers"
+          xcrun clang++ -arch x86_64 -fapple-kext -mkernel -nostdinc \
+            -I"$KHDR" -I"$SRC" -I"$SRC/../NVRM/accel" -I"$SRC/../NVRM" -I"$SRC/../NVRM/agdc" -I"$KAPI" \
+            -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
+            -mmacosx-version-min=15.0 -g0 -std=c++17 -fno-rtti -fno-exceptions -fno-builtin -fno-common \
+            -Wall -Wno-unused-parameter -Wno-inconsistent-missing-override -Wno-unused-function -O2 \
+            -UNMINTELFB_VIRTUAL -c "$SRC/intelfb.cpp" -o "$OUT/NMIntelFB.o"
+          xcrun clang++ -arch x86_64 -mmacosx-version-min=15.0 -fapple-kext -nostdlib \
+            -Xlinker -kext -lkmodc++ -lkmod -lcc_kext "$OUT/NMIntelFB.o" \
+            -o "$OUT/NMIntelFB.kext/Contents/MacOS/NMIntelFB"
+          cp "$SRC/Info.plist" "$OUT/NMIntelFB.kext/Contents/Info.plist"
+          plutil -lint "$OUT/NMIntelFB.kext/Contents/Info.plist"
+          echo "SIZE=$(stat -f %z "$OUT/NMIntelFB.kext/Contents/MacOS/NMIntelFB")"
+          echo "SHA256=$(shasum -a 256 "$OUT/NMIntelFB.kext/Contents/MacOS/NMIntelFB" | awk '{print $1}')"
+          echo "KMOD_INFO=$(nm "$OUT/NMIntelFB.kext/Contents/MacOS/NMIntelFB" | grep -c '_kmod_info')"
+          echo "METACLASS=$(nm "$OUT/NMIntelFB.kext/Contents/MacOS/NMIntelFB" | grep -c 'gMetaClass')"
+          echo "UNDEF=$(nm -u "$OUT/NMIntelFB.kext/Contents/MacOS/NMIntelFB" | wc -l | tr -d ' ')"
+          codesign -f -s - "$OUT/NMIntelFB.kext" >/dev/null 2>&1 || true
+
+      - name: Upload NMIntelFB-h1
         uses: actions/upload-artifact@v4
         with:
-          name: NMIntelFB-h0
-          path: NMIntelFB-h0.zip
+          name: NMIntelFB-h1
+          path: out/NMIntelFB.kext
