@@ -1,4 +1,4 @@
-name: Build WhateverXe 0.9.0 (G15 5511 Fastset v2)
+name: Build WhateverXe 0.9.0 (G15 5511 DSC Fix)
 
 on:
   workflow_dispatch:
@@ -19,9 +19,10 @@ jobs:
           curl -fsSL https://raw.githubusercontent.com/lf-deng/HP-ZHAN66-G4-Hackintosh-Tahoe/main/Patches/tgl-edp-keep-rateset-0.9.0.patch -o keep.patch
           git -C wex apply --check "$PWD/keep.patch"
           git -C wex apply "$PWD/keep.patch"
-          echo "=== lf-deng keepfix applied cleanly ==="
+          echo "=== WriteRegister check (for fallback only) ==="
+          grep -nE "orgTGLRegisterWrite|wrapTGLRegisterWrite|WriteRegister32" wex/WhateverXe/kern_xe.cpp | head -n 15 || true
 
-      - name: Patch exact 0.9.0 hooks (STRICT v2)
+      - name: Patch exact 0.9.0 hooks (STRICT DSC)
         run: |
           python3 - <<'PY'
           import pathlib, re
@@ -30,11 +31,13 @@ jobs:
           src = p.read_text(encoding="utf-8")
 
           helper = r"""
-          // === WEX G15 5511 exact helpers v2 (lock-free POD) ===
+          // === WEX G15 5511 exact helpers v3 (DSC keep + disable-DSC fallback) ===
           static int wexSkipGPUTicksState = 0;
           static int wexNoExtDPCDState = 0;
           static int wexFastsetKeepState = 0;
           static int wexFastsetForceBWState = 0;
+          static int wexFastsetForceSinkState = 0;
+          static int wexDisableDSCState = 0;
           static uint8_t wexDPCD000[16] {};
           static uint8_t wexDPCD2200[16] {};
           static uint8_t wexDPCD100[16] {};
@@ -94,10 +97,12 @@ jobs:
               }
               return s == 2;
           }
-          static bool wexSkipGPUTicks()   { return wexCheckFlag(&wexSkipGPUTicksState, "-wex-skip-gputicks"); }
-          static bool wexNoExtDPCD()      { return wexCheckFlag(&wexNoExtDPCDState, "-wex-no-ext-dpcd"); }
-          static bool wexFastsetKeep()    { return wexCheckFlag(&wexFastsetKeepState, "-wex-fastset-keep"); }
-          static bool wexFastsetForceBW() { return wexCheckFlag(&wexFastsetForceBWState, "-wex-fastset-force-bw"); }
+          static bool wexSkipGPUTicks()     { return wexCheckFlag(&wexSkipGPUTicksState, "-wex-skip-gputicks"); }
+          static bool wexNoExtDPCD()        { return wexCheckFlag(&wexNoExtDPCDState, "-wex-no-ext-dpcd"); }
+          static bool wexFastsetKeep()      { return wexCheckFlag(&wexFastsetKeepState, "-wex-fastset-keep"); }
+          static bool wexFastsetForceBW()   { return wexCheckFlag(&wexFastsetForceBWState, "-wex-fastset-force-bw"); }
+          static bool wexFastsetForceSink() { return wexCheckFlag(&wexFastsetForceSinkState, "-wex-fastset-force-sink"); }
+          static bool wexDisableDSC()       { return wexCheckFlag(&wexDisableDSCState, "-wex-disable-dsc"); }
 
           static void wexPublishDPCDDiag() {
               uint8_t diag[72] {};
@@ -165,7 +170,7 @@ jobs:
 
           static void wexDPCDOnWrite(uint32_t addr, const uint8_t *buf, size_t len) {
               if (!buf || len == 0) return;
-              if (addr + len <= 0x0100U || addr >= 0x0120U) return;
+              if (addr + len <= 0x0100U || addr >= 0x0164U) return;
               uint32_t idx = __atomic_fetch_add(&wexWriteLogCount, 1U, __ATOMIC_RELAXED);
               if (idx >= 8U) return;
               uint8_t *rec = &wexWriteLog[4 + idx * 8];
@@ -195,11 +200,11 @@ jobs:
               uint64_t diff = a > b ? a - b : b - a;
               return (diff + a + b) * 100ULL / (a + b) < 105ULL;
           }
-          // === end WEX G15 5511 exact helpers v2 ===
+          // === end WEX G15 5511 exact helpers v3 ===
           """
 
           m_first = re.search(r"^[ \t]*[^\n;{}]*\bXE::[A-Za-z_]\w*\s*\(", src, re.MULTILINE)
-          assert m_first, "Could not find first XE:: method"
+          assert m_first
           src = src[:m_first.start()] + helper + "\n" + src[m_first.start():]
 
           t_init = "void XE::init() {"
@@ -210,6 +215,8 @@ jobs:
               "\t\twexRoot->setProperty(\"WhateverXeNoExtDPCD\", wexNoExtDPCD() ? kOSBooleanTrue : kOSBooleanFalse);\n"
               "\t\twexRoot->setProperty(\"WhateverXeFastsetKeep\", wexFastsetKeep() ? kOSBooleanTrue : kOSBooleanFalse);\n"
               "\t\twexRoot->setProperty(\"WhateverXeFastsetForceBW\", wexFastsetForceBW() ? kOSBooleanTrue : kOSBooleanFalse);\n"
+              "\t\twexRoot->setProperty(\"WhateverXeFastsetForceSink\", wexFastsetForceSink() ? kOSBooleanTrue : kOSBooleanFalse);\n"
+              "\t\twexRoot->setProperty(\"WhateverXeDisableDSC\", wexDisableDSC() ? kOSBooleanTrue : kOSBooleanFalse);\n"
               "\t}\n", 1)
 
           t_reg = "uint32_t XE::wrapTGLRegisterRead(void *access, unsigned long reg) {"
@@ -304,7 +311,6 @@ jobs:
                               !(wf_tp & 0x80000000U) || ((wf_tp >> 8) & 7U) != 3U) wf_r |= 0x20U;
                           if (!(wf_pp & 0x80000000U) || (wf_cd & 0xC0000000U) != 0xC0000000U || !(wf_db & 0x40000000U)) wf_r |= 0x40U;
 
-                          // Allow SourceSize (0x200), LaneMismatch (0x400), Depth (0x800) so we verify live sink state
                           constexpr uint32_t wf_hw_info = 0x200U | 0x400U | 0x800U;
                           if (!(wf_r & ~wf_hw_info)) {
                               uint8_t wf_link[2] {}, wf_stat[3] {}, wf_dsc = 0;
@@ -350,6 +356,7 @@ jobs:
                       }
                       uint32_t wf_mask = 0x200U | 0x400U | 0x800U;
                       if ((wexFastsetForceBW() || (wf_dss2 & 0x80000000U)) && wf_sread && wf_symHz && wf_dn_ok) wf_mask |= 0x4000U;
+                      if (wexFastsetForceSink() && wf_sread && wf_symHz && wf_dn_ok) wf_mask |= 0x80U;
                       bool wf_hold = !(wf_r & ~wf_mask);
                       wf_diag.reasons = wf_r;
                       wf_diag.hold = wf_hold ? 1U : 0U;
@@ -366,12 +373,23 @@ jobs:
                           if (fb && wf_symHz) memcpy(static_cast<uint8_t *>(fb) + 0x4358, &wf_symHz, sizeof(wf_symHz));
                           return false;
                       }
+                      if (wexDisableDSC() && wf_port && wf_self->orgTGLWriteAUX && wf_diag.dpcd160 == 1) {
+                          uint8_t wf_zero = 0;
+                          uint32_t wf_wr = wrapTGLWriteAUX(wf_port, 0x160, &wf_zero, 1);
+                          uint32_t wf_rec[2] {0x30435344U, wf_wr};
+                          if (auto *wf_root = IORegistryEntry::getRegistryRoot()) {
+                              if (auto *wf_d = OSData::withBytes(wf_rec, sizeof(wf_rec))) {
+                                  wf_root->setProperty("WEXDSCWrite", wf_d);
+                                  wf_d->release();
+                              }
+                          }
+                      }
                   }
                   return true;
               }"""
           src = src.replace(t_hwr, fastset_block, 1)
           p.write_text(src, encoding="utf-8")
-          print("ALL V2 PATCHES APPLIED CLEANLY")
+          print("ALL V3 DSC PATCHES APPLIED CLEANLY")
           PY
 
       - name: Build WhateverXe.kext
@@ -382,10 +400,10 @@ jobs:
           KEXT=$(find . -maxdepth 4 -name "WhateverXe.kext" -type d | head -n 1)
           echo "Built: $KEXT"
           test -n "$KEXT"
-          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$PWD/../WhateverXe-0.9.0-G15Fix-v2.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$KEXT" "$PWD/../WhateverXe-0.9.0-G15DSC.zip"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: WhateverXe-0.9.0-G15Fix-v2
-          path: WhateverXe-0.9.0-G15Fix-v2.zip
+          name: WhateverXe-0.9.0-G15DSC
+          path: WhateverXe-0.9.0-G15DSC.zip
